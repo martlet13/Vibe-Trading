@@ -1,4 +1,4 @@
-"""Contract tests for token-usage fields on ``GET /swarm/runs/{run_id}``.
+"""Contract tests for token-usage fields on ``GET /api/desk/runs/{run_id}``.
 
 The detail response must surface the run's stored usage — totals, provider,
 model and the ``token_source`` provenance label — with the same key names the
@@ -18,15 +18,14 @@ persisted ``run.json`` state — the same isolation idiom as
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
 import api_server
-import src.api.swarm_routes as swarm_routes
-from src.swarm.models import RunStatus, SwarmRun
-from src.swarm.store import SwarmStore
+import src.api.desk_run_routes as desk_run_routes
+from src.run_store.models import RunStatus, SwarmRun
+from src.run_store.store import SwarmStore
 
 
 @pytest.fixture
@@ -35,7 +34,7 @@ def swarm_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SwarmStore:
     store = SwarmStore(base_dir=tmp_path / "runs")
     monkeypatch.delenv("API_AUTH_KEY", raising=False)
     monkeypatch.setattr(api_server, "_API_KEY", "")
-    monkeypatch.setattr(swarm_routes, "_swarm_runtime", SimpleNamespace(_store=store))
+    monkeypatch.setattr(desk_run_routes, "_get_run_store", lambda: store)
     return store
 
 
@@ -72,7 +71,7 @@ def test_detail_returns_stored_token_totals_and_provider_model(
         token_source="provider",
     )
 
-    response = _client().get("/swarm/runs/run-usage")
+    response = _client().get("/api/desk/runs/run-usage")
 
     assert response.status_code == 200
     payload = response.json()
@@ -90,7 +89,7 @@ def test_detail_returns_int_zero_totals_for_never_run(
     is present with honest defaults — int 0 totals, None token_source."""
     _seed_run(swarm_store, "run-never-executed")
 
-    response = _client().get("/swarm/runs/run-never-executed")
+    response = _client().get("/api/desk/runs/run-never-executed")
 
     assert response.status_code == 200
     payload = response.json()
@@ -127,7 +126,7 @@ def test_detail_reflects_updated_stored_run_not_stale_snapshot(
         )
     )
 
-    payload = _client().get("/swarm/runs/run-updated").json()
+    payload = _client().get("/api/desk/runs/run-updated").json()
 
     assert payload["total_input_tokens"] == 9000
     assert payload["total_output_tokens"] == 700
@@ -148,7 +147,7 @@ def test_detail_gates_non_public_provider_and_endpoint_shaped_model(
         model="http://10.0.0.5:8080/v1",
     )
 
-    payload = _client().get("/swarm/runs/run-unsanitized").json()
+    payload = _client().get("/api/desk/runs/run-unsanitized").json()
 
     assert payload["provider"] == "[redacted]"
     assert payload["model"] == "[redacted]"

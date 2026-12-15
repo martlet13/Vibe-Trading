@@ -1,6 +1,6 @@
 ---
 name: smc-orderflow
-description: "Crypto strategy: Smart Money Concepts entries (BOS/CHoCH, order blocks, FVG retests) confirmed by order flow (delta or absorption from the Bybit trade archive), with a stop-loss and take-profit fixed on every position. Backtestable on USDT perpetuals or spot."
+description: "Crypto strategy: SMC entries (BOS/CHoCH, order blocks, FVG retests) confirmed by Bybit-archive order flow, with a stop-loss and take-profit on every position."
 category: strategy
 ---
 

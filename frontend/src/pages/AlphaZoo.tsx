@@ -73,23 +73,6 @@ const ZOO_CARDS: ZooCard[] = [
   },
 ];
 
-// Benchmarkable data universes (bench + compare): each one needs a panel loader
-// on the backend, so there is no Korea/India entry — the KRX factor capability
-// is a metadata universe, not a benchmark universe.
-const UNIVERSE_OPTIONS = [
-  { value: "csi300" },
-  { value: "sp500" },
-  { value: "btc-usdt" },
-];
-
-// Metadata universe -> the benchmark universe whose panel represents it. Markets
-// without a panel (equity_in, equity_kr, futures) are intentionally absent.
-const BENCH_UNIVERSE_FOR_METADATA: Record<string, string> = {
-  equity_cn: "csi300",
-  equity_us: "sp500",
-  crypto: "btc-usdt",
-};
-
 // Factor-metadata universes for the browse filter; GET /alpha/list filters on
 // these directly (they are the values shown in each alpha's "universe" column).
 const FILTER_UNIVERSE_OPTIONS = [
@@ -153,6 +136,12 @@ function BrowseView() {
   const setVisibleCount = (update: number | ((n: number) => number)) => setDraft((d) => ({ ...d, visibleCount: typeof update === "function" ? update(d.visibleCount) : update }));
   const [total, setTotal] = useState(0);
   const toggleSelected = (id: string) => setDraft((d) => ({ ...d, selected: d.selected.includes(id) ? d.selected.filter((v) => v !== id) : [...d.selected, id] }));
+
+  const selectedAlpha = selected.size === 1 ? alphas.find((a) => selected.has(a.id)) : undefined;
+  // Retain the existing US/CN preference for factors that support several markets.
+  const selectedBenchUniverse = selectedAlpha?.universe.includes("equity_us") ? "sp500"
+    : selectedAlpha?.universe.includes("equity_cn") ? "csi300"
+    : selectedAlpha?.universe.includes("equity_in") ? "nifty100" : "csi300";
 
   const compareHref =
     selected.size >= 2
@@ -317,7 +306,7 @@ function BrowseView() {
           >
             <option value="">{i18n.t("alphaZoo.allUniverses")}</option>
             {FILTER_UNIVERSE_OPTIONS.map((u) => (
-              <option key={u.value} value={u.value} disabled={u.value === "btc-usdt"}>
+              <option key={u.value} value={u.value}>
                 {i18n.t("alphaZoo.universeOption." + u.value as any)}
               </option>
             ))}
@@ -332,7 +321,7 @@ function BrowseView() {
           {selected.size >= 2 ? ` (${selected.size})` : ""}
         </Link>
         <Link
-          to={selected.size === 1 ? `/alpha-zoo/bench?alpha_id=${encodeURIComponent([...selected][0])}&zoo=${encodeURIComponent(alphas.find((a) => a.id === [...selected][0])?.zoo ?? "alpha101")}&universe=${alphas.find((a) => a.id === [...selected][0])?.universe.includes("equity_us") ? "sp500" : "csi300"}` : selected.size > 1 ? compareHref : "/alpha-zoo/bench"}
+          to={selected.size === 1 ? `/alpha-zoo/bench?alpha_id=${encodeURIComponent([...selected][0])}&zoo=${encodeURIComponent(selectedAlpha?.zoo ?? "alpha101")}&universe=${selectedBenchUniverse}` : selected.size > 1 ? compareHref : "/alpha-zoo/bench"}
           className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-primary text-primary-foreground text-sm font-medium hover:opacity-90 transition"
         >
           <Play className="h-3.5 w-3.5" aria-hidden="true" /> {selected.size ? i18n.t("analysis.evaluateSelected", { count: selected.size }) : i18n.t("alphaZoo.runBenchmark")}
@@ -459,6 +448,7 @@ function DetailView({ alphaId }: DetailProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const navigate = useNavigate();
+  const readiness = useReadiness();
 
   useEffect(() => {
     let alive = true;
@@ -511,12 +501,11 @@ function DetailView({ alphaId }: DetailProps) {
   const formulaLatex = (meta["formula_latex"] as string | undefined) || "";
   const nickname = (meta["nickname"] as string | undefined) || "";
   // An alpha's metadata universes (equity_us, equity_kr, ...) are not bench
-  // universes; only the three names with panel loaders are. Translate, and drop
-  // the prefill when the alpha's markets have no benchmark panel (Korea, India)
-  // rather than handing BenchView a value its selector cannot hold.
-  const benchUniverse = (((meta["universe"] as string[] | undefined) || [])
-    .map((u) => BENCH_UNIVERSE_FOR_METADATA[u])
-    .find(Boolean)) || "";
+  // universes: readiness names the market each benchmark represents. Drop the
+  // prefill when no benchmark covers the alpha's markets (e.g. Korea), or
+  // until readiness arrives, rather than handing BenchView a value its
+  // selector cannot hold.
+  const benchUniverse = benchUniverseForMarkets(readiness, (meta["universe"] as string[] | undefined) || []);
 
   // Keep period in sync with the BenchView form default so the prefilled
   // form values match what users see if they click "Run bench" from here.
@@ -649,6 +638,7 @@ function BenchView() {
       period: q.get("period") || "2020-2025",
       top: Math.min(5, Math.max(1, Number(q.get("top") || "5"))),
       alphaId: q.get("alpha_id") || "",
+      simulateCosts: false, capital: "", borrow: "",
     };
   }, [locSearch]);
 
@@ -663,8 +653,12 @@ function BenchView() {
   const readiness = useReadiness();
   const startBench = async (event: FormEvent) => {
     event.preventDefault();
-    if (universe === "btc-usdt") { job.setFormError(i18n.t("analysis.ready_single_asset")); return; }
-    await job.submit({ zoo, universe, period, top: Number.isFinite(top) && top > 0 ? Math.min(5, top) : 5, ...(alphaId ? { alpha_id: alphaId } : {}) });
+    const blocked = universeSubmitError(readiness, universe);
+    if (blocked) { job.setFormError(blocked); return; }
+    const costs = draft.simulateCosts
+      ? { capital: Number(draft.capital), borrow_rate: Number(draft.borrow) / 100 }
+      : undefined;
+    await job.submit({ zoo, universe, period, ...(costs && { costs }), top: Number.isFinite(top) && top > 0 ? Math.min(5, top) : 5, ...(alphaId ? { alpha_id: alphaId } : {}) });
   };
 
   return (
@@ -718,11 +712,7 @@ function BenchView() {
             disabled={busy}
             className="w-full px-3 py-2 rounded-lg border border-border/60 bg-background text-sm focus:outline-none focus:ring-2 focus:ring-primary/30 disabled:opacity-50"
           >
-            {UNIVERSE_OPTIONS.map((u) => (
-              <option key={u.value} value={u.value} disabled={u.value === "btc-usdt"}>
-                {i18n.t("alphaZoo.universeOption." + u.value as any)}
-              </option>
-            ))}
+            <UniverseOptions readiness={readiness} selected={universe} />
           </select>
         </div>
         <div>
@@ -770,6 +760,27 @@ function BenchView() {
             )}
           </button>
         </div>
+        <fieldset disabled={busy} className="col-span-full flex flex-wrap items-center gap-4 border-t border-border/60 pt-3 text-sm">
+          <label className="flex items-center gap-2">
+            <input type="checkbox" checked={draft.simulateCosts ?? false}
+              onChange={(e) => setDraft({ ...draft, simulateCosts: e.target.checked })} />
+            {i18n.t("alphaZoo.simulateCosts")}
+          </label>
+          {draft.simulateCosts && (
+            <>
+              <label className="flex flex-wrap items-center gap-2">{i18n.t("alphaZoo.costCapital")}
+                <input type="number" required min="0.01" step="any" value={draft.capital ?? ""}
+                  className="w-36 rounded-lg border border-border bg-background px-2 py-1"
+                  onChange={(e) => setDraft({ ...draft, capital: e.target.value })} />
+              </label>
+              <label className="flex flex-wrap items-center gap-2">{i18n.t("alphaZoo.costBorrow")}
+                <input type="number" required min="0" step="any" value={draft.borrow ?? ""}
+                  className="w-24 rounded-lg border border-border bg-background px-2 py-1"
+                  onChange={(e) => setDraft({ ...draft, borrow: e.target.value })} />
+              </label>
+            </>
+          )}
+        </fieldset>
         {formError && (
           <p
             className="sm:col-span-2 lg:col-span-5 text-xs text-red-600 dark:text-red-400"
@@ -838,6 +849,7 @@ function ProgressPanel({
 }
 
 function ResultPanel({ result }: { result: AlphaBenchResult }) {
+  const replay = result.meta?.cost_replay;
   const chartRef = useRef<HTMLDivElement>(null);
 
   useChartLifecycle(chartRef, () => {
@@ -900,6 +912,21 @@ function ResultPanel({ result }: { result: AlphaBenchResult }) {
         ))}
       </div>
 
+      {replay && (
+        <section className="rounded-xl border border-border/60 bg-card p-4 text-sm">
+          <h3 className="font-medium">{i18n.t("alphaZoo.costReplay")} · {replay.alpha_id}</h3>
+          <dl className="mt-3 grid gap-3 sm:grid-cols-3">
+            {[
+              [i18n.t("alphaZoo.costGross"), (100 * replay.gross_return).toFixed(2) + "%"],
+              [i18n.t("alphaZoo.costNet"), (100 * replay.net_return).toFixed(2) + "%"],
+              [i18n.t("alphaZoo.costCapped"), replay.capped_orders],
+            ].map(([label, value]) => (
+              <div key={label}><dt className="text-muted-foreground">{label}</dt>
+                <dd className="font-mono tabular-nums">{value}</dd></div>
+            ))}
+          </dl>
+        </section>
+      )}
       {/* Top tables */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <TopTable title={i18n.t("alphaZoo.topByIr")} rows={result.top5_by_ir || []} />
@@ -1044,7 +1071,8 @@ function CompareView() {
   const startCompare = async (event: FormEvent) => {
     event.preventDefault();
     if (ids.length < 2) { job.setFormError(i18n.t("alphaZoo.enterAtLeast2")); return; }
-    if (universe === "btc-usdt") { job.setFormError(i18n.t("analysis.ready_single_asset")); return; }
+    const blocked = universeSubmitError(readiness, universe);
+    if (blocked) { job.setFormError(blocked); return; }
     await job.submit({ alpha_ids: ids, universe, period, sort });
   };
 
@@ -1098,11 +1126,7 @@ function CompareView() {
               disabled={busy}
               className="w-full px-3 py-2 rounded-lg border border-border/60 bg-background text-sm focus:outline-none focus:ring-2 focus:ring-primary/30 disabled:opacity-50"
             >
-              {UNIVERSE_OPTIONS.map((u) => (
-                <option key={u.value} value={u.value} disabled={u.value === "btc-usdt"}>
-                  {i18n.t("alphaZoo.universeOption." + u.value as any)}
-                </option>
-              ))}
+              <UniverseOptions readiness={readiness} selected={universe} />
             </select>
           </div>
           <div>
@@ -1270,13 +1294,67 @@ function useReadiness() {
   return { data, error, retry: () => setRetry((n) => n + 1) };
 }
 
-function ReadinessPanel({ readiness, universe, count }: { readiness: ReturnType<typeof useReadiness>; universe: string; count?: number }) {
+type Readiness = ReturnType<typeof useReadiness>;
+
+// Bench and compare offer exactly the universes GET /alpha/readiness lists, in
+// its order; the backend registry is the only list. A selection the response
+// does not list (an old deep link or saved draft) stays visible but disabled.
+// Before the response arrives only the current selection is shown.
+function benchUniverseOptions(readiness: Readiness, selected: string): string[] {
+  if (!readiness.data) return [selected];
+  const offered = Object.keys(readiness.data.universes);
+  return offered.includes(selected) ? offered : [selected, ...offered];
+}
+
+// Why `universe` cannot be submitted, or null when it can. The option list and
+// both submit handlers share this one predicate, so a disabled option can never
+// be submitted. When readiness failed to load, the server's own validation decides.
+function universeSubmitError(readiness: Readiness, universe: string): string | null {
+  if (!readiness.data) return readiness.error ? null : i18n.t("analysis.checkingData");
+  const info = readiness.data.universes[universe];
+  if (!info) return i18n.t("alphaZoo.universeNotOffered", { universe });
+  return info.reason === "single_asset" ? singleAssetMessage(universe) : null;
+}
+
+// The benchmark whose panel represents the first of an alpha's markets that has
+// one, or "" when none does or readiness has not arrived.
+function benchUniverseForMarkets(readiness: Readiness, markets: string[]): string {
+  const rows = Object.entries(readiness.data?.universes ?? {});
+  for (const market of markets) {
+    const match = rows.find(([, row]) => row.metadata_tag === market);
+    if (match) return match[0];
+  }
+  return "";
+}
+
+function universeLabel(universe: string): string {
+  return i18n.t("alphaZoo.universeOption." + universe, { defaultValue: universe });
+}
+
+function singleAssetMessage(universe: string): string {
+  return i18n.t("analysis.ready_single_asset", { universe: universeLabel(universe) });
+}
+
+function UniverseOptions({ readiness, selected }: { readiness: Readiness; selected: string }) {
+  return <>
+    {benchUniverseOptions(readiness, selected).map((value) => (
+      <option key={value} value={value} disabled={readiness.data !== null && universeSubmitError(readiness, value) !== null}>
+        {universeLabel(value)}
+      </option>
+    ))}
+  </>;
+}
+
+function ReadinessPanel({ readiness, universe, count }: { readiness: Readiness; universe: string; count?: number }) {
   const info = readiness.data?.universes[universe];
+  const message = info
+    ? info.reason === "single_asset" ? singleAssetMessage(universe) : i18n.t(`analysis.ready_${info.reason}`)
+    : readiness.data ? i18n.t("alphaZoo.universeNotOffered", { universe }) : readiness.error || i18n.t("analysis.checkingData");
   return <div className="space-y-2 rounded-xl border bg-card p-4 text-sm" role="status">
     <p>{i18n.t("analysis.evaluationScope", { count: count ?? "–" })}</p>
-    <p className={info?.ready ? "text-muted-foreground" : "text-warning"}>{info ? i18n.t(`analysis.ready_${info.reason}`) : readiness.error || i18n.t("analysis.checkingData")}</p>
+    <p className={info?.ready ? "text-muted-foreground" : "text-warning"}>{message}</p>
     {readiness.error && <button onClick={readiness.retry} className="text-primary underline">{i18n.t("connection.retry")}</button>}
-    {info && !info.ready && universe !== "btc-usdt" && <Link to="/settings" className="inline-block text-primary underline">{i18n.t("layout.settings")}</Link>}
+    {info && !info.ready && info.reason !== "single_asset" && <Link to="/settings" className="inline-block text-primary underline">{i18n.t("layout.settings")}</Link>}
   </div>;
 }
 

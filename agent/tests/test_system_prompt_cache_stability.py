@@ -9,24 +9,27 @@ marks on the system message — for everything after the ``## State`` section.
 
 The fix: the volatile summary rides the first **user** message wrapped in an
 ``<agent-state>`` envelope (same convention as ``<recalled-memories>``), and
-the system template no longer has a ``## State`` section. The system prompt is
-now byte-identical across runs as long as the registry, skills, and date
-minute do not change.
+the system template no longer has a ``## State`` section. The system prompt is now byte-identical across turns. The minute-resolution
+current date rides in the user-message envelope.
 """
 
 from __future__ import annotations
 
+from src.product.tool_policy import ToolPolicy
+from src.config.accessor import get_env_config
+
+
 import pytest
 
-from src.agent.context import ContextBuilder
-from src.agent.memory import WorkspaceMemory
+from src.product.context import ContextBuilder
+from src.product.resources.memory import WorkspaceMemory
 from src.agent.tools import ToolRegistry
 
 pytestmark = pytest.mark.unit
 
 
 def _builder(memory: WorkspaceMemory) -> ContextBuilder:
-    return ContextBuilder(ToolRegistry(), memory)
+    return ContextBuilder(ToolRegistry(policy=ToolPolicy.from_config(get_env_config())), memory)
 
 
 class TestSystemPromptCacheStability:
@@ -43,7 +46,7 @@ class TestSystemPromptCacheStability:
         m2.increment("backtest")
 
         # Freeze the clock so only run_dir/counters differ between the two.
-        import src.agent.context as ctx
+        import src.product.context as ctx
         from datetime import datetime, timezone
 
         frozen = datetime(2026, 10, 6, 12, 0, 0, tzinfo=timezone.utc)
@@ -87,32 +90,29 @@ class TestSystemPromptCacheStability:
     def test_empty_state_leaves_user_message_untouched(self) -> None:
         messages = _builder(WorkspaceMemory()).build_messages("analyze AAPL")
 
-        assert messages[-1]["content"] == "analyze AAPL"
+        content = messages[-1]["content"]
+        assert content.startswith("<agent-state>")
+        assert "current-date-time:" in content
+        assert content.endswith("analyze AAPL")
 
-    def test_state_envelope_sits_before_recalled_memories(self) -> None:
-        class _Recall:
-            title = "prefers conciseness"
-            memory_type = "preference"
-            body = "keep answers short"
+    def test_state_envelope_sits_before_recalled_memories(self, tmp_path) -> None:
+        from src.memory.store import MemoryStore
 
-        class _PersistentMemory:
-            snapshot = None
-
-            def find_relevant(self, query: str, max_results: int = 3):
-                return [_Recall()]
+        store = MemoryStore(tmp_path / "memory")
+        store.save("prefers conciseness", "keep answers short", "preference", symbols=["AAPL"])
 
         m = WorkspaceMemory()
         m.run_dir = "/runs/x"
-        builder = ContextBuilder(ToolRegistry(), m, persistent_memory=_PersistentMemory())
+        builder = ContextBuilder(ToolRegistry(policy=ToolPolicy.from_config(get_env_config())), m, persistent_memory=store)
 
         user = builder.build_messages("analyze AAPL")[-1]["content"]
 
         # Both envelopes ride the same user message; order between them does
         # not matter, but both must precede the raw user text.
         assert "<agent-state>" in user
-        assert "<recalled-memories>" in user
+        assert "<recalled-memories" in user
         assert user.index("<agent-state>") < user.index("analyze AAPL")
-        assert user.index("<recalled-memories>") < user.index("analyze AAPL")
+        assert user.index("<recalled-memories") < user.index("analyze AAPL")
 
     def test_state_envelope_stays_outside_user_message_tags(self) -> None:
         """loop.py may wrap the raw text in <user-message> tags (goal context).
@@ -128,3 +128,29 @@ class TestSystemPromptCacheStability:
         closing = user.index("</user-message>")
         opening = user.index("<user-message>")
         assert "<agent-state>" not in user[opening:closing]
+
+
+class TestUserTimezone:
+    """The model is told which zone the user reads times in, outside the cached prompt."""
+
+    def test_configured_zone_reaches_the_envelope_not_the_system_prompt(self, monkeypatch) -> None:
+        from src.config.accessor import reset_env_config
+
+        monkeypatch.setenv("VIBE_TRADING_USER_TIMEZONE", "Asia/Shanghai")
+        reset_env_config()
+        messages = _builder(WorkspaceMemory()).build_messages("when does 600519.SH open?")
+
+        assert "- user-timezone: Asia/Shanghai (UTC+08:00)" in messages[-1]["content"]
+        assert "user-timezone: Asia" not in messages[0]["content"]
+        assert "convert it to the `user-timezone`" in messages[0]["content"]
+
+    def test_invalid_zone_falls_back_to_the_machine_zone(self, monkeypatch) -> None:
+        from src.config.accessor import reset_env_config
+        from src.product.context import user_timezone_label
+
+        monkeypatch.setenv("VIBE_TRADING_USER_TIMEZONE", "Mars/Olympus")
+        reset_env_config()
+        label = user_timezone_label()
+
+        assert "Mars" not in label
+        assert label.endswith(")") and "(UTC" in label

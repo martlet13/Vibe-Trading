@@ -26,6 +26,7 @@ import numpy as np
 import pandas as pd
 
 from backtest.constraints import apply_constraints_frame, load_constraints
+from backtest.loaders.base import ohlc_price_policy
 from backtest.loaders.rsshub_events import (
     FeedSpec,
     RSSHubEventProvider,
@@ -38,6 +39,7 @@ from backtest.loaders.tushare_fundamentals import (
     TushareFundamentalProvider,
     enrich_price_frames_with_fundamentals,
 )
+from backtest.metric_keys import validate_metric_keys
 from backtest.metrics import (
     bar_returns,
     by_exit_reason_stats,
@@ -46,6 +48,7 @@ from backtest.metrics import (
     calc_metrics,
     entry_returns,
     period_returns,
+    trading_days_per_year,
 )
 from backtest.models import EquitySnapshot, FillRecord, Position, TradeRecord
 from backtest.rebalance_mask import (
@@ -145,31 +148,6 @@ def _detect_market_for_align(code: str) -> str:
     return "equity"
 
 
-# ─── Forward-fill helpers (numpy, avoid pandas overhead) ───
-
-
-def _ffill_1d(col: np.ndarray, limit: int) -> None:
-    """In-place forward-fill a 1D array with limit."""
-    count = 0
-    last_valid = np.nan
-    for i in range(len(col)):
-        if np.isnan(col[i]):
-            count += 1
-            if count <= limit and not np.isnan(last_valid):
-                col[i] = last_valid
-        else:
-            last_valid = col[i]
-            count = 0
-
-
-def _ffill_2d(arr: np.ndarray, limit: int = 5) -> np.ndarray:
-    """Forward-fill NaN values column-wise with limit."""
-    out = arr.copy()
-    for col in range(out.shape[1]):
-        _ffill_1d(out[:, col], limit)
-    return out
-
-
 # ─── Signal alignment (reused from daily_portfolio logic) ───
 
 
@@ -243,11 +221,82 @@ def evaluation_start_index(config: Dict[str, Any], dates: pd.DatetimeIndex) -> i
     return start
 
 
+def _with_offset_labels(frame: pd.DataFrame) -> pd.DataFrame:
+    """Return ``frame`` with a tz-aware index written as ISO-8601 with offset.
+
+    An intraday artifact must name the instant each row stands for, so its
+    labels read ``2026-12-10T09:30:00+08:00``: the exchange's wall time and
+    the offset a reader needs to place it in any other zone. Naive (daily)
+    indexes are returned unchanged.
+
+    Args:
+        frame: Frame about to be written as CSV.
+
+    Returns:
+        ``frame`` itself, or a copy whose index holds the ISO strings.
+    """
+    index = frame.index
+    if not isinstance(index, pd.DatetimeIndex) or index.tz is None:
+        return frame
+    labelled = frame.copy()
+    labelled.index = pd.Index([stamp.isoformat() for stamp in index], name=index.name)
+    return labelled
+
+
+def fit_basket(at_scale: Callable, fits: Callable):
+    """Find the largest common multiplier for a lot-rounded basket.
+
+    Args:
+        at_scale: Build all planned orders at one multiplier.
+        fits: Check the whole basket including commissions.
+
+    Returns:
+        Best feasible plan or None when even a near-zero plan cannot fit.
+    """
+    result = None
+    low, high = 0.0, 1.0
+    for _ in range(50):
+        mid = (low + high) / 2.0
+        candidate = at_scale(mid)
+        if fits(candidate):
+            low, result = mid, candidate
+        else:
+            high = mid
+    return result
+
+
+def within_rebalance_band(held, reference, tolerance):
+    """Check drift at the unslipped open.
+
+    Args:
+        held: Current size.
+        reference: Lot-rounded target size.
+        tolerance: Maximum fractional deviation.
+
+    Returns:
+        Whether the current size falls within a positive tolerance band.
+    """
+    return tolerance > 0 and abs(held - reference) <= tolerance * abs(reference)
+
+
+def normalize_weights(pos: pd.DataFrame) -> pd.DataFrame:
+    """Limit gross exposure per bar without scaling up smaller allocations.
+
+    Args:
+        pos: Dated target positions after per-symbol clipping and optimization.
+
+    Returns:
+        Target weights with gross exposure of at most one.
+    """
+    return pos.div(pos.abs().sum(axis=1).clip(lower=1.0), axis=0)
+
+
 def _align(
     data_map: Dict[str, pd.DataFrame],
     signal_map: Dict[str, pd.Series],
     codes: List[str],
     optimizer: Optional[Callable] = None,
+    calendar_groups: dict | None = None,
 ) -> tuple:
     """Build aligned date index, close matrix, target-position matrix, return matrix.
 
@@ -259,6 +308,7 @@ def _align(
         signal_map: code -> signal Series.
         codes: Valid instrument codes.
         optimizer: Optional weight optimiser ``(ret, pos, dates) -> pos``.
+        calendar_groups: Original timezone equality groups for frozen inputs.
 
     Returns:
         (dates, close_df, close_val_df, positions_df, returns_df). ``close_df``
@@ -278,8 +328,23 @@ def _align(
     indexes = [ns_index[c] for c in codes]
     merged = np.unique(np.concatenate([index.asi8 for index in indexes]))
     common_tz = indexes[0].tz
-    if all(index.tz == common_tz for index in indexes) and common_tz is not None:
+    same_zone = (
+        all(calendar_groups[c] == calendar_groups[codes[0]] for c in codes)
+        if calendar_groups is not None
+        else all(index.tz == common_tz for index in indexes)
+    )
+    aware = [index.tz is not None for index in indexes]
+    if any(aware) and not all(aware):
+        raise ValueError(
+            "cannot align bars with and without a timezone: "
+            f"{sorted(c for c, a in zip(codes, aware) if not a)} carry no clock"
+        )
+    if same_zone and common_tz is not None:
         dates = pd.DatetimeIndex(pd.to_datetime(merged, utc=True).tz_convert(common_tz))
+    elif common_tz is not None:
+        # Exchanges in different zones share no wall clock; the union is
+        # kept as instants on UTC, offset and all, never as naive labels.
+        dates = pd.DatetimeIndex(pd.to_datetime(merged, utc=True))
     else:
         dates = pd.DatetimeIndex(merged)
 
@@ -362,8 +427,7 @@ def _align(
     if optimizer is not None:
         pos = optimizer(ret, pos, dates)
 
-    scale = pos.abs().sum(axis=1).clip(lower=1.0)
-    pos = pos.div(scale, axis=0)
+    pos = normalize_weights(pos)
 
     return dates, close, close_val, pos, ret
 
@@ -589,9 +653,7 @@ class BaseEngine(ABC):
         # "reject any open_price <= 0" behavior. An exactly-zero open is always
         # rejected (undefined size = notional / price); negatives are handled by
         # abs()-based sizing and margin below.
-        self.allow_nonpositive_prices: bool = bool(
-            config.get("allow_nonpositive_prices", False)
-        )
+        self.allow_nonpositive_prices = config.get("allow_nonpositive_prices") is True
         #: Bar fields consulted, in order, for the price-limit base price.
         #: Futures engines put ``pre_settle`` first: exchanges set the band off
         #: the previous settlement, not the previous close.
@@ -696,6 +758,21 @@ class BaseEngine(ABC):
             Rounded size.
         """
 
+    def _execution_commission(self, size: float, price: float, direction: int, is_open: bool) -> float:
+        """Apply the declared experiment multiplier to execution fees and taxes."""
+        multiplier = float(self.config.get("execution_cost_multiplier", 1.0))
+        if not math.isfinite(multiplier) or multiplier < 0:
+            raise ValueError("execution_cost_multiplier must be finite and non-negative")
+        return self.calc_commission(size, price, direction, is_open) * multiplier
+
+    def _execution_price(self, price: float, direction: int) -> float:
+        """Apply extra adverse slippage before the venue's tick-grid rounding."""
+        bps = float(self.config.get("extra_slippage_bps", 0.0))
+        if not math.isfinite(bps) or not 0 <= bps < 10000:
+            raise ValueError("extra_slippage_bps must be finite and in [0, 10000)")
+        shocked = price + abs(price) * direction * bps / 10000 if bps else price
+        return self.apply_slippage(shocked, direction)
+
     @abstractmethod
     def calc_commission(self, size: float, price: float, direction: int, is_open: bool) -> float:
         """Calculate commission for a trade.
@@ -791,7 +868,7 @@ class BaseEngine(ABC):
         price = float(raw)
         if price <= 0 and not self.allow_nonpositive_prices:
             return None
-        return self.apply_slippage(price, direction)
+        return self._execution_price(price, direction)
 
     def limit_band(
         self, symbol: str, bar: pd.Series, limit: float
@@ -985,6 +1062,7 @@ class BaseEngine(ABC):
         signal_engine: Any,
         run_dir: Path,
         bars_per_year: int | None = 252,
+        *, emit_metrics: bool = True,
     ) -> Dict[str, Any]:
         """Full backtest pipeline.
 
@@ -996,6 +1074,7 @@ class BaseEngine(ABC):
             signal_engine: SignalEngine with ``generate()`` method.
             run_dir: Artifacts output directory.
             bars_per_year: Annualisation factor.
+            emit_metrics: Print scalar results for the CLI runner.
 
         Returns:
             Metrics dictionary.
@@ -1016,9 +1095,16 @@ class BaseEngine(ABC):
         if not data_map:
             print(json.dumps({"error": "No data fetched"}))
             sys.exit(1)
-        data_map = _maybe_enrich_fundamentals(data_map, config)
-        data_map = _maybe_enrich_events(data_map, config)
-        data_map = _maybe_enrich_orderflow(data_map, config)
+        # Frozen run artifacts already contain the enrichment seen by the strategy.
+        if not config.get("frozen_data_manifest"):
+            data_map = _maybe_enrich_fundamentals(data_map, config)
+            data_map = _maybe_enrich_events(data_map, config)
+            data_map = _maybe_enrich_orderflow(data_map, config)
+        # The run exports what it was given, not its market's restatement of
+        # it: Research Lab freezes the export as a replay's input and the
+        # replay prepares it again, so a restated export (a CEDEAR ratio
+        # change) was restated twice or sized on a later unit basis (#2538).
+        source_map = data_map
         data_map = self.prepare_market_data(data_map)
 
         # 2. Generate signals
@@ -1044,8 +1130,11 @@ class BaseEngine(ABC):
 
         # 3. Pre-compute target weights (with optimizer)
         opt_fn = _load_optimizer(config)
+        from backtest.frozen import calendar_timezone_groups, validate_calendar_groups
+        groups = validate_calendar_groups(getattr(loader, "calendar_timezone_groups", None), data_map)
+        saved_groups = groups if groups is not None else calendar_timezone_groups(data_map)
         dates, close_df, close_val_df, target_pos, ret_df = _align(
-            data_map, signal_map, valid_codes, optimizer=opt_fn,
+            data_map, signal_map, valid_codes, optimizer=opt_fn, calendar_groups=groups,
         )
 
         # Sync codes after _align may have dropped all-NaN symbols
@@ -1078,7 +1167,7 @@ class BaseEngine(ABC):
         # at its first traded open in the window, as the strategy can.
         basket_ret = _basket_entry_returns(close_df, data_map, list(ret_df.columns))
         bench_ret = basket_ret.mean(axis=1) if basket_ret.shape[1] > 0 else pd.Series(0.0, index=dates)
-        from backtest.benchmark import default_benchmark, resolve_benchmark
+        from backtest.benchmark import benchmark_from_prices, default_benchmark, resolve_benchmark
 
         basket_codes = list(ret_df.columns)
         basket_label = (
@@ -1086,23 +1175,43 @@ class BaseEngine(ABC):
             else f"equal-weight basket of {len(basket_codes)} symbols"
         )
         benchmark_metadata = {"benchmark_kind": "equal_weight", "benchmark_label": basket_label}
+        external_equity = None
         requested = config.get("benchmark")
         source = config.get("source", "yfinance")
-        ticker = default_benchmark(basket_codes, source) if requested == "auto" else requested
+        frozen = bool(config.get("frozen_data_manifest"))
+        reference = getattr(loader, "benchmark_input", None) if frozen else None
+        ticker = requested
+        if requested == "auto":
+            ticker = reference.ticker if reference is not None else default_benchmark(basket_codes, source)
+        benchmark_to_save = None
         reason = "no default benchmark for the evaluated symbols" if requested == "auto" else "no benchmark requested"
         if ticker:
-            result = resolve_benchmark(
-                strategy_codes=basket_codes, source=source, explicit=ticker,
-                start_date=config.get("start_date", ""), end_date=config.get("end_date", ""),
-                interval=interval, loader=loader if source != "auto" else None,
-            )
-            window_return = result.total_return_over(dates) if result is not None else None
-            if result is not None and window_return is not None:
+            if reference is not None:
+                result = benchmark_from_prices(reference.ticker, reference.prices)
+            else:
+                # The benchmark may fetch bars after the strategy's loader scope has ended.
+                with ohlc_price_policy(config.get("allow_nonpositive_prices") is True):
+                    result = resolve_benchmark(
+                        strategy_codes=basket_codes,
+                        source="local" if frozen else source,
+                        explicit=ticker,
+                        start_date=config.get("start_date", ""),
+                        end_date=config.get("end_date", ""),
+                        interval=interval,
+                        loader=loader if source != "auto" or frozen else None,
+                    )
+            external_equity = result.normalized_equity_over(dates) if result is not None else None
+            if result is not None and external_equity is not None:
                 bench_ret = result.returns_over(dates)
                 benchmark_metadata = {
                     "benchmark_kind": "external", "benchmark_label": result.ticker,
-                    "benchmark_ticker": result.ticker, "benchmark_return": window_return,
+                    "benchmark_ticker": result.ticker,
+                    "benchmark_return": float(external_equity.iloc[-1]) - 1.0,
                 }
+                if not frozen or reference is not None:
+                    benchmark_to_save = result
+            elif reference is not None:
+                raise ValueError(f"frozen benchmark {ticker!r} lacks usable prices in the evaluation window")
             else:
                 reason = f"benchmark {ticker!r} could not be resolved over the evaluation window"
         benchmark_warning = (
@@ -1110,10 +1219,15 @@ class BaseEngine(ABC):
             if benchmark_metadata["benchmark_kind"] == "equal_weight" else None
         )
 
-        bench_equity = self.initial_capital * (1 + bench_ret).cumprod()
+        bench_equity = self.initial_capital * (
+            external_equity if external_equity is not None else (1 + bench_ret).cumprod()
+        )
 
         # 6. Metrics
         realized_turnover = calc_fill_turnover_series(self.fill_records, equity_series)
+        # The runner states the trading days of the source it resolved; a
+        # direct caller falls back to the configured source (#2483).
+        trading_days = config.get("_run_card_trading_days") or trading_days_per_year(source)
         m = calc_metrics(
             equity_series,
             self.trades,
@@ -1122,6 +1236,7 @@ class BaseEngine(ABC):
             bench_ret,
             actual_pos,
             turnover_series=realized_turnover,
+            bars_per_day=bars_per_year / trading_days if bars_per_year else 1.0,
         )
         m.update(benchmark_metadata)
         if "benchmark_return" in benchmark_metadata:
@@ -1242,12 +1357,41 @@ class BaseEngine(ABC):
 
         # 8. Artifacts
         self._write_artifacts(
-            run_dir, data_map, dates, equity_series, bench_equity, bench_ret,
+            run_dir, source_map, dates, equity_series, bench_equity, bench_ret,
             target_pos, m, valid_codes,
         )
+        validate_metric_keys(m)
+
+        benchmark_input = None
+        if benchmark_to_save is not None:
+            from backtest.frozen import BENCHMARK_PRICE_ARTIFACT, write_benchmark_prices
+
+            prices = benchmark_to_save.input_prices()
+            write_benchmark_prices(run_dir / BENCHMARK_PRICE_ARTIFACT, prices)
+            benchmark_input = {"ticker": benchmark_to_save.ticker, "path": BENCHMARK_PRICE_ARTIFACT}
+            if prices.index.tz is not None:
+                benchmark_input["timezone"] = str(prices.index.tz)
 
         # 9. Trust Layer run card
+        from backtest.frozen import serialize_calendar_timezone
+        zones = {
+            f"artifacts/ohlcv_{code}.csv": frame.index.tz
+            for code, frame in source_map.items() if frame.index.tz is not None
+        }
+        if dates.tz is not None:
+            zones["artifacts/equity.csv"] = dates.tz
+        serialized_zones = {path: serialize_calendar_timezone(tz) for path, tz in zones.items()}
+        # A replay of these artifacts must see the currency the source declared
+        # (#2534): an engine that books in a required currency refuses bars
+        # without one.
+        quote_currencies = {
+            f"artifacts/ohlcv_{code}.csv": frame.attrs["quote_currency"]
+            for code, frame in source_map.items()
+            if isinstance(frame.attrs.get("quote_currency"), str) and frame.attrs["quote_currency"]
+        }
         card_warnings = list(config.get("content_filter_warnings") or [])
+        if frozen and requested and reference is None:
+            card_warnings.append("No frozen benchmark prices were saved; the original benchmark is not verified.")
         if config.get("_run_card_caliber_warning"):
             card_warnings.append(config["_run_card_caliber_warning"])
         if config.get("_run_card_annualisation_warning"):
@@ -1266,6 +1410,15 @@ class BaseEngine(ABC):
             data_sources=_run_card_data_sources(config, loader),
             strategy_path=run_dir / "code" / "signal_engine.py",
             warnings=card_warnings or None,
+            benchmark_input=benchmark_input,
+            calendar_timezones={
+                path: zone for path, zone in serialized_zones.items() if zone is not None
+            },
+            unsupported_calendar_timezones=[
+                path for path, zone in serialized_zones.items() if zone is None
+            ],
+            calendar_timezone_groups=saved_groups,
+            quote_currencies=quote_currencies or None,
             tool_traces=[
                 {
                     "tool": "backtest",
@@ -1281,7 +1434,8 @@ class BaseEngine(ABC):
         # Print scalar metrics (skip nested dicts for JSON compat).
         # Explosive annual_return may be +inf; match options/run_card and emit
         # null instead of a bare Infinity token (invalid RFC-8259 JSON).
-        print(json.dumps(_json_safe_scalar_metrics(m), indent=2, allow_nan=False))
+        if emit_metrics:
+            print(json.dumps(_json_safe_scalar_metrics(m), indent=2, allow_nan=False))
         return m
 
     # ── Execution loop ──
@@ -1414,16 +1568,10 @@ class BaseEngine(ABC):
                 # zero (a funding debit leaves it there) not even the empty plan
                 # fits, and the full-scale plan used to fall through to
                 # _execute_open_order and abort the run (#1542).
-                fitting: list[_OpenOrder] = []
-                low, high = 0.0, 1.0
-                for _ in range(50):
-                    mid = (low + high) / 2.0
-                    candidate = _plans(mid, observe=False)
-                    if sum(order.cost for order in candidate) <= self.available_cash(ts) + 1e-9:
-                        low, fitting = mid, candidate
-                    else:
-                        high = mid
-                planned = fitting
+                planned = fit_basket(
+                    lambda scale: _plans(scale, observe=False),
+                    lambda orders: sum(order.cost for order in orders) <= self.available_cash(ts) + 1e-9,
+                ) or []
                 fitted = {order.symbol for order in planned}
                 for symbol in wanted:
                     if symbol not in fitted:
@@ -1489,7 +1637,7 @@ class BaseEngine(ABC):
                     _val_arr=_val_arr,
                 )
                 self._active_symbol = c
-                exit_price = self.apply_slippage(mark_price, -pos.direction)
+                exit_price = self._execution_price(mark_price, -pos.direction)
                 if not self.can_liquidate_at_end(c, last_ts):
                     # The market's sell rule (e.g. unsettled securities) also
                     # binds the terminal close: keep the position open and
@@ -1613,7 +1761,8 @@ class BaseEngine(ABC):
                 for s, ep in zip(syms, entry_prices)
             ])
 
-            margins = sizes * entry_prices / leverages
+            # abs() as in _calc_margin: collateral stays positive at a negative price.
+            margins = sizes * np.abs(entry_prices) / leverages
             pnls = directions * sizes * (current_prices - entry_prices)
             return self.capital + float(np.sum(margins + pnls))
 
@@ -1656,7 +1805,7 @@ class BaseEngine(ABC):
             if need_close:
                 if self.can_execute(symbol, 0, bar):
                     open_price = self.execution_open(bar)
-                    price = self.apply_slippage(open_price, -current_pos.direction)
+                    price = self._execution_price(open_price, -current_pos.direction)
                     self._close_position(symbol, price, ts, "signal")
                 else:
                     return  # blocked (e.g. limit-down can't sell)
@@ -1714,7 +1863,7 @@ class BaseEngine(ABC):
         elif open_price == 0 or (open_price < 0 and not self.allow_nonpositive_prices):
             rejected("invalid_price")
             return None
-        price = self.apply_slippage(open_price, direction)
+        price = self._execution_price(open_price, direction)
         if require_positive_price:
             self._validate_rebalance_values(price, positive=True)
         leverage = self._leverage_for_symbol(symbol)
@@ -1726,7 +1875,7 @@ class BaseEngine(ABC):
             rejected("zero_size")
             return None
         margin = self._calc_margin(symbol, size, price, leverage)
-        commission = self.calc_commission(
+        commission = self._execution_commission(
             size, price, direction, is_open=True
         )
         return _OpenOrder(
@@ -1823,7 +1972,7 @@ class BaseEngine(ABC):
                         continue
                     raw_price = self.execution_open(bar)
                     self._validate_rebalance_values(raw_price, positive=True)
-                    price = self.apply_slippage(raw_price, -before.direction)
+                    price = self._execution_price(raw_price, -before.direction)
                     self._validate_rebalance_values(price, positive=True)
                     reductions.append(self._plan_reduction(before, 0.0, price))
                     if target_direction == 0:
@@ -1850,8 +1999,8 @@ class BaseEngine(ABC):
             self._validate_rebalance_values(raw_price, before.leverage, leverage)
             target_notional = abs(target_weight) * equity * before.leverage
             prices = (
-                self.apply_slippage(raw_price, before.direction),
-                self.apply_slippage(raw_price, -before.direction),
+                self._execution_price(raw_price, before.direction),
+                self._execution_price(raw_price, -before.direction),
             )
             self._validate_rebalance_values(*prices, positive=True)
             sizes = tuple(
@@ -1873,9 +2022,7 @@ class BaseEngine(ABC):
                 reference_size = self.round_size(
                     self._calc_raw_size(symbol, target_notional, raw_price), raw_price
                 )
-                if abs(before.size - reference_size) <= self.rebalance_tolerance * abs(
-                    reference_size
-                ):
+                if within_rebalance_band(before.size, reference_size, self.rebalance_tolerance):
                     continue
 
             increase = sizes[0] > before.size + 1e-9
@@ -1897,7 +2044,7 @@ class BaseEngine(ABC):
                     size=size,
                     leverage=leverage,
                     margin=self._calc_margin(symbol, size, price, leverage),
-                    commission=self.calc_commission(
+                    commission=self._execution_commission(
                         size, price, before.direction, is_open=True
                     ),
                 )
@@ -2000,7 +2147,7 @@ class BaseEngine(ABC):
                     margin=self._calc_margin(
                         order.symbol, size, order.price, order.leverage
                     ),
-                    commission=self.calc_commission(
+                    commission=self._execution_commission(
                         size, order.price, order.direction, is_open=True
                     ),
                 )
@@ -2014,15 +2161,7 @@ class BaseEngine(ABC):
                 scaled.append(candidate)
             return scaled
 
-        fitted: Optional[list[_OpenOrder]] = None
-        low, high = 0.0, 1.0
-        for _ in range(50):
-            mid = (low + high) / 2.0
-            candidate = _at_scale(mid)
-            if _fits(candidate):
-                low, fitted = mid, candidate
-            else:
-                high = mid
+        fitted = fit_basket(_at_scale, _fits)
         if fitted is not None and len(fitted) < len(opens):
             dropped_symbols = sorted(
                 {order.symbol for order in opens}
@@ -2059,7 +2198,7 @@ class BaseEngine(ABC):
         realized_pnl = self._calc_pnl(
             before.symbol, before.direction, closed_size, before.entry_price, price
         )
-        exit_commission = self.calc_commission(
+        exit_commission = self._execution_commission(
             closed_size, price, before.direction, is_open=False
         )
         self._validate_rebalance_values(
@@ -2254,7 +2393,7 @@ class BaseEngine(ABC):
         self._active_symbol = pos.symbol
         pnl = self._calc_pnl(pos.symbol, pos.direction, pos.size, pos.entry_price, exit_price)
         margin = self._calc_margin(pos.symbol, pos.size, pos.entry_price, pos.leverage)
-        exit_comm = self.calc_commission(pos.size, exit_price, pos.direction, is_open=False)
+        exit_comm = self._execution_commission(pos.size, exit_price, pos.direction, is_open=False)
         return margin + pnl - exit_comm
 
     def _close_position(
@@ -2274,7 +2413,7 @@ class BaseEngine(ABC):
         margin = self._calc_margin(symbol, pos.size, pos.entry_price, pos.leverage)
         exit_margin = self._calc_margin(symbol, pos.size, exit_price, pos.leverage)
         pnl_pct = pnl / margin * 100 if margin > 1e-9 else 0.0
-        exit_comm = self.calc_commission(pos.size, exit_price, pos.direction, is_open=False)
+        exit_comm = self._execution_commission(pos.size, exit_price, pos.direction, is_open=False)
 
         self.capital += margin + pnl - exit_comm
 
@@ -2395,13 +2534,27 @@ class BaseEngine(ABC):
         metrics: dict,
         codes: List[str],
     ) -> None:
-        """Write CSV artifacts compatible with daily_portfolio format."""
+        """Write CSV artifacts compatible with daily_portfolio format.
+
+        Args:
+            run_dir: Run directory; files go under ``artifacts/``.
+            data_map: Bars as loaded, before ``prepare_market_data``; each is
+                written as ``ohlcv_<code>.csv``, the input a frozen replay reads.
+            dates: Evaluated bar index.
+            equity_series: Account equity on ``dates``.
+            bench_equity: Benchmark equity on ``dates``.
+            bench_ret: Benchmark per-bar returns.
+            target_pos: Target weights per bar and symbol.
+            metrics: Run metrics.
+            codes: Traded symbols.
+        """
+        validate_metric_keys(metrics)
         out = run_dir / "artifacts"
         out.mkdir(parents=True, exist_ok=True)
 
         # OHLCV per symbol
         for code, df in data_map.items():
-            df.to_csv(out / f"ohlcv_{code}.csv")
+            _with_offset_labels(df).to_csv(out / f"ohlcv_{code}.csv")
 
         # Equity curve. Same cash-seeded returns as calc_metrics, so the ret
         # column compounds back to total_return and agrees with drawdown.
@@ -2418,28 +2571,31 @@ class BaseEngine(ABC):
             "active_ret": port_ret - bench_ret.reindex(dates).fillna(0.0),
         }, index=dates)
         eq_df.index.name = "timestamp"
-        eq_df.to_csv(out / "equity.csv")
+        _with_offset_labels(eq_df).to_csv(out / "equity.csv")
 
         # ``positions.csv`` is execution truth.  Keep optimiser requests in a
         # separate artifact so blocked/rounded/scaled fills remain auditable.
         actual_pos = self._actual_positions_frame(codes)
-        actual_pos.to_csv(out / "positions.csv")
+        _with_offset_labels(actual_pos).to_csv(out / "positions.csv")
         target_out = target_pos.copy()
         target_out.index.name = "timestamp"
-        target_out.to_csv(out / "target_positions.csv")
+        _with_offset_labels(target_out).to_csv(out / "target_positions.csv")
 
         # Trades (compatible format): two rows per round trip, entry then exit.
         # The entry row is the opening fill as executed. A TradeRecord's
         # entry_price is the weighted cost after any scale-ins while its
         # entry_time stays on the first open, so pairing those two would
         # report a fill that never happened. Scale-ins stay in fills.jsonl.
+        # Keep date-only output for naive midnight bars. Other runs need
+        # full timestamps to match trades to the equity curve.
+        date_only = dates.tz is None and dates.equals(dates.normalize())
         trade_rows = []
         for t in self.trades:
             # Entry event
             entry_price = t.entry_price if t.open_price is None else t.open_price
             entry_qty = t.size if t.open_size is None else t.open_size
             trade_rows.append({
-                "timestamp": str(t.entry_time.date()) if hasattr(t.entry_time, "date") else str(t.entry_time),
+                "timestamp": t.entry_time.date().isoformat() if date_only else t.entry_time.isoformat(),
                 "code": t.symbol,
                 "side": "buy" if t.direction == 1 else "sell",
                 "price": entry_price,
@@ -2457,7 +2613,7 @@ class BaseEngine(ABC):
             except Exception:
                 hold_days = 0
             trade_rows.append({
-                "timestamp": str(t.exit_time.date()) if hasattr(t.exit_time, "date") else str(t.exit_time),
+                "timestamp": t.exit_time.date().isoformat() if date_only else t.exit_time.isoformat(),
                 "code": t.symbol,
                 "side": "sell" if t.direction == 1 else "buy",
                 "price": t.exit_price,
@@ -2535,3 +2691,27 @@ class BaseEngine(ABC):
             if pd.notna(val):
                 return float(val)
         return fallback
+
+
+def bar_date(bar: pd.Series):
+    """Extract the trading date from a bar.
+
+    Args:
+        bar: Row with a trade date, date column or timestamp index.
+
+    Returns:
+        The trading date or None when unavailable.
+    """
+    for col in ("trade_date", "date"):
+        if col in bar.index:
+            val = bar[col]
+            if hasattr(val, "date"):
+                return val.date()
+            try:
+                return pd.Timestamp(val).date()
+            except Exception:
+                pass
+    # Fall back to bar name (index timestamp)
+    if hasattr(bar, "name") and hasattr(bar.name, "date"):
+        return bar.name.date()
+    return None

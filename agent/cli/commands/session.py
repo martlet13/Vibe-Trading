@@ -1,17 +1,13 @@
-"""``/history``, ``/search``, ``/export`` — session lifecycle commands.
-
-* ``/history`` lists recent sessions (legacy ``cmd_sessions``).
-* ``/search <query>`` runs FTS5 across the session store via
-  :class:`src.session.search.SessionSearchIndex`.
-* ``/export`` is a placeholder — the rich export lives in the Web bubble.
-"""
+"""``/history``, ``/search``, ``/export`` — session lifecycle commands."""
 
 from __future__ import annotations
 
+import json
+from itertools import count
+from pathlib import Path
 from typing import Any
 
 from rich.console import Console
-from rich.panel import Panel
 from rich.text import Text
 
 from cli.theme import get_console
@@ -23,10 +19,21 @@ def _resolve_console() -> Console:
 
 
 def cmd_history(ctx: Any = None, *args: str) -> int:  # noqa: ARG001
-    """List recent sessions via legacy ``cmd_sessions``."""
+    """List recent sessions using the session history handler.
+
+    Args:
+        ctx: Unused interactive context.
+        *args: Extra arguments are rejected.
+
+    Returns:
+        Zero after listing sessions, or one if the history handler raises an exception.
+    """
     console = _resolve_console()
+    if args:
+        console.print(Text("Usage: /history", style="bold red"))
+        return 1
     try:
-        from cli._legacy import cmd_sessions
+        from cli.commands.sessions import cmd_sessions
 
         cmd_sessions()
         return 0
@@ -36,7 +43,16 @@ def cmd_history(ctx: Any = None, *args: str) -> int:  # noqa: ARG001
 
 
 def cmd_search(ctx: Any = None, *args: str) -> int:  # noqa: ARG001
-    """Full-text search across recorded sessions."""
+    """Full-text search across recorded sessions.
+
+    Args:
+        ctx: Unused interactive context.
+        *args: Search query words joined with spaces.
+
+    Returns:
+        Zero after displaying matches or reporting an empty result, or one for a missing query or a
+        search error.
+    """
     console = _resolve_console()
     if not args:
         console.print(Text("Usage: /search <query>", style="bold red"))
@@ -67,14 +83,93 @@ def cmd_search(ctx: Any = None, *args: str) -> int:  # noqa: ARG001
     return 0
 
 
-def cmd_export(ctx: Any = None, *args: str) -> int:  # noqa: ARG001
-    """Placeholder until the rich export lands."""
+def cmd_export(ctx: Any = None, *args: str) -> int:
+    """Export all display messages in the active session.
+
+    Args:
+        ctx: Interactive session context.
+        *args: One format, md or json.
+
+    Returns:
+        Zero on success or one on invalid input, read or write failure.
+    """
+    from cli.main import _session_store
+
     console = _resolve_console()
-    body = Text()
-    body.append("/export is not yet wired up to the interactive CLI.\n\n", style="dim")
-    body.append("Until then: ", style="dim")
-    body.append("the web UI exports md/json from the message footer.", style="bold")
-    console.print(Panel(body, title="/export", border_style="dim", padding=(1, 2)))
+    if args not in (("md",), ("json",)):
+        console.print(Text("Usage: /export md or /export json", style="bold red"))
+        return 1
+    sid = getattr(ctx, "session_id", None)
+    if not sid:
+        console.print(Text("No active session to export.", style="bold red"))
+        return 1
+    try:
+        messages = [
+            {"role": message.role, "content": message.content}
+            for message in _session_store().get_messages(sid, limit=None)
+            if message.role in {"user", "assistant"}
+        ]
+        if not messages:
+            raise ValueError("No messages to export.")
+        if args[0] == "json":
+            content = json.dumps({"session_id": sid, "messages": messages}, ensure_ascii=False, indent=2)
+        else:
+            content = f"# Session {sid}\n\n" + "\n\n".join(
+                f"## {row['role']}\n\n{row['content']}" for row in messages
+            )
+        stem = "session-" + Path(sid).name
+        for index in count():
+            suffix = f"-{index}" if index else ""
+            path = Path.cwd() / f"{stem}{suffix}.{args[0]}"
+            try:
+                stream = path.open("x", encoding="utf-8")
+            except FileExistsError:
+                continue
+            try:
+                with stream:
+                    stream.write(content + "\n")
+            except OSError:
+                path.unlink(missing_ok=True)
+                raise
+            break
+    except Exception as exc:
+        console.print(Text(f"/export failed: {exc}", style="bold red"))
+        return 1
+    console.print(Text(f"Exported {len(messages)} messages to {path}"))
+    return 0
+
+
+def cmd_fork(ctx: Any = None, *args: str) -> int:
+    """Fork the active session at a specified turn and switch to the fork.
+
+    Args:
+        ctx: Interactive context holding the active session ID and optional transcript.
+        *args: Source turn ID followed by optional title words.
+
+    Returns:
+        Zero on successful fork, or one for missing inputs or a failed fork.
+    """
+    console = _resolve_console()
+    session_id = getattr(ctx, "session_id", None)
+    if not session_id or not args:
+        console.print(Text("Usage: /fork <turn-id> [title]", style="bold red"))
+        return 1
+    try:
+        from cli.commands.common import run_with_session_service
+        from cli.main import _session_store
+
+        turn_id, *title_parts = args
+        session = run_with_session_service(
+            _session_store(),
+            lambda service: service.fork_session(session_id, turn_id, title=" ".join(title_parts)),
+        )
+        ctx.session_id = session.session_id
+        if hasattr(ctx, "transcript"):
+            ctx.transcript = []
+    except Exception as exc:  # noqa: BLE001 - preserve the REPL on refusal
+        console.print(Text(f"/fork failed: {exc}", style="bold red"))
+        return 1
+    console.print(Text(f"Forked session {session.session_id} from turn {turn_id}.", style="bold"))
     return 0
 
 
@@ -82,11 +177,21 @@ _DISPATCH = {
     "history": cmd_history,
     "search": cmd_search,
     "export": cmd_export,
+    "fork": cmd_fork,
 }
 
 
 def run(ctx: Any = None, command: str = "history", *args: str) -> int:
-    """Dispatch ``run("history")`` / ``run("search", ...)`` / ``run("export")``."""
+    """Dispatch a session slash command.
+
+    Args:
+        ctx: Interactive context passed to the handler.
+        command: Command name without the leading slash.
+        *args: Arguments passed to the handler.
+
+    Returns:
+        Handler exit status, or one for an unknown command.
+    """
     handler = _DISPATCH.get(command)
     if handler is None:
         console = _resolve_console()
@@ -95,4 +200,4 @@ def run(ctx: Any = None, command: str = "history", *args: str) -> int:
     return handler(ctx, *args)
 
 
-__all__ = ["run", "cmd_history", "cmd_search", "cmd_export"]
+__all__ = ["run", "cmd_history", "cmd_search", "cmd_export", "cmd_fork"]

@@ -20,6 +20,79 @@ def _configure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sources: list[di
     monkeypatch.setattr(local_loader, "_CONFIG_PATH", config_path)
 
 
+def test_local_csv_preserves_inferred_day_first_dates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    csv = tmp_path / "day-first.csv"
+    csv.write_text("date,open,high,low,close,volume\n31/01/2026,10,12,9,11,100\n02/03/2026,11,13,10,12,200\n")
+    _configure(monkeypatch, tmp_path, [{"symbol": "TEST", "type": "csv", "path": str(csv)}])
+    monkeypatch.setenv("VIBE_TRADING_DATA_CACHE", "0")
+
+    bars = local_loader.DataLoader().fetch(["TEST"], "2026-01-01", "2026-03-31")["TEST"]
+
+    assert list(bars.index) == [pd.Timestamp("2026-01-31"), pd.Timestamp("2026-03-02")]
+    assert bars["close"].tolist() == [11, 12]
+
+
+@pytest.mark.parametrize("date_format", [None, "ISO8601"])
+def test_local_csv_keeps_mixed_fractional_second_precision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, date_format: str | None,
+) -> None:
+    path = tmp_path / "bars.csv"
+    path.write_text(
+        "date,open,high,low,close\n"
+        "2026-01-02T09:30:00.000Z,10,12,9,11\n"
+        "2026-01-02T09:35:00Z,20,22,19,21\n",
+        encoding="utf-8",
+    )
+    source = {"symbol": "TEST", "type": "csv", "path": str(path)}
+    if date_format:
+        source["date_format"] = date_format
+    _configure(monkeypatch, tmp_path, [source])
+
+    bars = local_loader.DataLoader().fetch(
+        ["TEST"], "2026-01-02", "2026-01-02", interval="5m",
+    )["TEST"]
+
+    # The file's UTC instants come back on the exchange clock.
+    assert bars.index.tolist() == [
+        pd.Timestamp("2026-01-02 09:30", tz="UTC").tz_convert("America/New_York"),
+        pd.Timestamp("2026-01-02 09:35", tz="UTC").tz_convert("America/New_York"),
+    ]
+    assert bars["close"].tolist() == [11, 21]
+
+
+@pytest.mark.parametrize("file_type", ["csv", "parquet"])
+def test_session_date_selects_the_exchange_day_and_uses_a_separate_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_type: str,
+) -> None:
+    from backtest.loaders import base
+
+    monkeypatch.setattr(base, "loader_cache_enabled", lambda: True)
+    monkeypatch.setattr(base, "loader_cache_root", lambda: tmp_path / "cache")
+    path = tmp_path / f"bars.{file_type}"
+    index = pd.date_range("2024-03-11", periods=2, tz="Asia/Shanghai")
+    bars = pd.DataFrame(
+        {"open": [10, 20], "high": [12, 22], "low": [9, 19], "close": [11, 21]},
+        index=index,
+    )
+    if file_type == "csv":
+        bars.to_csv(path, index_label="date")
+    else:
+        pytest.importorskip("pyarrow")
+        bars.to_parquet(path)
+    source = {"symbol": "TEST", "type": file_type, "path": str(path)}
+
+    def fetch(**options: str) -> pd.DataFrame:
+        _configure(monkeypatch, tmp_path, [{**source, **options}])
+        return local_loader.DataLoader().fetch(["TEST"], "2024-03-11", "2024-03-11")["TEST"]
+
+    assert fetch()["close"].tolist() == [21]
+    session = fetch(timestamp_basis="session_date")
+    assert session.index.tolist() == [pd.Timestamp("2024-03-11")]
+    assert session["close"].tolist() == [11]
+    assert len(list((tmp_path / "cache").rglob("*.parquet"))) == 2
+    assert fetch()["close"].tolist() == [21]
+
+
 def test_local_loader_fetches_csv_with_local_prefix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -65,17 +138,17 @@ def test_local_loader_fetches_csv_with_local_prefix(
 
 
 def _intraday_csv(tmp_path: Path) -> Path:
-    """Write 8 hourly bars on 2026-01-01 (00:00..07:00)."""
+    """Write 8 hourly UTC bars that are 00:00..07:00 New York on 2026-01-01."""
     rows = ["Date,Open,High,Low,Close,Volume"]
     bars = [
-        ("2026-01-01 00:00:00", 10, 12, 9, 11, 100),
-        ("2026-01-01 01:00:00", 11, 13, 10, 12, 110),
-        ("2026-01-01 02:00:00", 12, 14, 11, 13, 120),
-        ("2026-01-01 03:00:00", 13, 15, 12, 14, 130),
-        ("2026-01-01 04:00:00", 14, 16, 13, 15, 140),
-        ("2026-01-01 05:00:00", 15, 17, 14, 16, 150),
-        ("2026-01-01 06:00:00", 16, 18, 15, 17, 160),
-        ("2026-01-01 07:00:00", 17, 19, 16, 18, 170),
+        ("2026-01-01 05:00:00", 10, 12, 9, 11, 100),
+        ("2026-01-01 06:00:00", 11, 13, 10, 12, 110),
+        ("2026-01-01 07:00:00", 12, 14, 11, 13, 120),
+        ("2026-01-01 08:00:00", 13, 15, 12, 14, 130),
+        ("2026-01-01 09:00:00", 14, 16, 13, 15, 140),
+        ("2026-01-01 10:00:00", 15, 17, 14, 16, 150),
+        ("2026-01-01 11:00:00", 16, 18, 15, 17, 160),
+        ("2026-01-01 12:00:00", 17, 19, 16, 18, 170),
     ]
     rows += [f"{d},{o},{h},{lo},{c},{v}" for d, o, h, lo, c, v in bars]
     path = tmp_path / "intraday.csv"
@@ -111,7 +184,11 @@ def test_local_loader_resamples_intraday_to_coarser_interval(
     )
 
     df = frames["AAA.US"]
-    assert len(df) == 2  # 00:00-03:59 and 04:00-07:59 buckets
+    # 00:00-03:59 and 04:00-07:59 buckets on the exchange's clock.
+    assert df.index.tolist() == [
+        pd.Timestamp("2026-01-01 00:00", tz="America/New_York"),
+        pd.Timestamp("2026-01-01 04:00", tz="America/New_York"),
+    ]
     first, second = df.iloc[0], df.iloc[1]
     # First 4H bar aggregates hours 0-3.
     assert first["open"] == 10
@@ -352,3 +429,35 @@ def test_parquet_explicit_date_column_wins_over_datetime_index(
     assert result is not None
     assert result.index.tolist() == list(pd.date_range("2026-02-01", periods=2))
     assert columns["date"] == "date"  # the caller's mapping is never mutated
+
+
+def test_parquet_datetime_index_can_share_name_with_unused_column(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("pyarrow")
+    dates = pd.date_range("2026-01-01", periods=2, name="timestamp")
+    frame = pd.DataFrame(
+        {
+            "timestamp": [1, 2],
+            "open": [10.0, 11.0],
+            "high": [12.0, 13.0],
+            "low": [9.0, 10.0],
+            "close": [11.0, 12.0],
+        },
+        index=dates,
+    )
+    path = tmp_path / "bars.parquet"
+    frame.to_parquet(path, engine="pyarrow")
+    _configure(
+        monkeypatch,
+        tmp_path,
+        [{"symbol": "AAA.US", "type": "parquet", "path": str(path)}],
+    )
+
+    bars = local_loader.DataLoader().fetch(
+        ["AAA.US"], "2026-01-01", "2026-01-02"
+    )["AAA.US"]
+
+    assert_loader_contract(bars, context="local parquet index")
+    pd.testing.assert_index_equal(bars.index, dates.rename("trade_date"))
+    assert bars["close"].tolist() == [11.0, 12.0]

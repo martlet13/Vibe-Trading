@@ -27,6 +27,8 @@ from types import ModuleType
 from typing import Any, Mapping
 
 from src.config.paths import get_runtime_root
+from src.trading.connectors._shared import safe_call as _safe_call
+from src.trading.connectors._shared import save_private_config
 
 CONFIG_FILENAME = "tiger.json"
 
@@ -166,14 +168,7 @@ def load_config() -> TigerConfig:
 
 def save_config(config: TigerConfig) -> Path:
     """Persist Tiger settings with owner-only permissions."""
-    path = config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(asdict(config), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    try:
-        path.chmod(0o600)
-    except OSError:
-        pass
-    return path
+    return save_private_config(config_path(), config)
 
 
 def tigeropen_available() -> bool:
@@ -721,23 +716,3 @@ def _bar_to_dict(item: Any) -> dict[str, Any]:
         "close": _first(item, ("close",)),
         "volume": _first(item, ("volume",)),
     }
-
-
-def _safe_call(obj: Any, name: str, *args: Any, **kwargs: Any) -> Any:
-    """Call ``obj.name(*args, **kwargs)`` if it exists, retrying without kwargs.
-
-    Tiger SDK signatures vary across versions (some read methods take an
-    ``account`` kwarg, some bind it from the client config). We try the richer
-    call first and fall back to the no-arg form so a signature drift degrades to
-    a usable call instead of an error.
-    """
-    fn = getattr(obj, name, None)
-    if fn is None:
-        return None
-    try:
-        return fn(*args, **kwargs)
-    except TypeError:
-        try:
-            return fn(*args)
-        except TypeError:
-            return fn()

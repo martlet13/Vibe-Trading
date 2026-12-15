@@ -147,6 +147,17 @@ def test_default_lexicon_scorer_bounds() -> None:
     assert 0.0 <= default_lexicon_scorer("beat surge record", "") <= 1.0
 
 
+def test_default_lexicon_scorer_reads_typographic_punctuation() -> None:
+    # Same tokenizer gap as the sentiment tool (#2362): news headlines use curly
+    # quotes, em/en dashes and "…" around lexicon words.
+    assert default_lexicon_scorer("Analysts turn “bullish” on chipmakers", "") == 1.0
+    assert default_lexicon_scorer("Earnings ‘beat’ estimates", "") == 1.0
+    assert default_lexicon_scorer("Shares surge—then plunge on recall", "") == -1 / 3
+    assert default_lexicon_scorer("Profit rose–a record", "Then a recall…") == 1 / 3
+    # ASCII-hyphenated compounds still do not score as their parts.
+    assert default_lexicon_scorer("short-term profit-taking", "") == 0.0
+
+
 # ── No-default-catalogue + per-symbol code formatting + loud failures ─────────
 
 
@@ -263,7 +274,11 @@ def test_malformed_timeout_env_falls_back_to_default(
     frame = provider.query_events(["AAA"], as_of="2024-01-31")
 
     assert not frame.empty
-    assert client.timeouts == [DEFAULT_TIMEOUT_S]
+    # Malformed source settings still use their original default, but dispatch
+    # is now also capped by the gateway's unchanged source budget.
+    from src.data_gateway import get_gateway
+    assert len(client.timeouts) == 1
+    assert 0 < client.timeouts[0] <= min(DEFAULT_TIMEOUT_S, get_gateway().config.source_timeout)
 
 
 def test_malformed_budget_env_falls_back_to_default(
@@ -280,7 +295,11 @@ def test_malformed_budget_env_falls_back_to_default(
     frame = provider.query_events(["AAA"], as_of="2024-01-31")
 
     assert not frame.empty
-    assert client.timeouts == [DEFAULT_TIMEOUT_S]
+    # Malformed source settings still use their original default, but dispatch
+    # is now also capped by the gateway's unchanged source budget.
+    from src.data_gateway import get_gateway
+    assert len(client.timeouts) == 1
+    assert 0 < client.timeouts[0] <= min(DEFAULT_TIMEOUT_S, get_gateway().config.source_timeout)
 
 
 def test_reachable_but_empty_feed_does_not_raise() -> None:

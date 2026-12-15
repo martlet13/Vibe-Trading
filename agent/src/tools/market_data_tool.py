@@ -8,8 +8,8 @@ from datetime import date
 
 from typing import Any
 
-from src.agent.tools import BaseTool
-from src.market_data import DEFAULT_MAX_ROWS, fetch_market_data_json
+from src.agent.tools import BaseTool, FileBoundTool
+from src.market_data import DEFAULT_MAX_ROWS, RAW_ADJUSTMENT, fetch_market_data_json
 from backtest.engines._market_hooks import _detect_market
 from backtest.loaders.registry import VALID_SOURCES
 from backtest.runner import _VALID_INTERVALS
@@ -76,65 +76,70 @@ def _valid_iso_date(value: str) -> bool:
     return True
 
 
-class MarketDataTool(BaseTool):
+class MarketDataTool(FileBoundTool, BaseTool):
     """Fetch normalized OHLCV data through repository loaders."""
 
     name = "get_market_data"
+    background_safe = True
+    use_user_date_window = True
     description = (
-        "Fetch normalized OHLCV market data through the repository loader layer. "
-        "Use this for stock, ETF, index, or crypto price bars before writing raw "
-        "yfinance/OKX/Tushare scripts. Volume units are source- and market-dependent "
-        "(A-share sources report board lots of 100 shares, HK/US sources report single "
-        "shares); read the per-symbol _provenance.volume_unit field ('lots' / 'shares' / "
-        "null=undeclared) before interpreting or comparing volume values. Price caliber "
-        "is source-dependent too (some sources adjust for splits/dividends, others serve "
-        "raw quotes); read _provenance.adjustment ('raw' / 'split' / 'split_dividend' / "
-        "'split_dividend_additive' / 'na' / 'unknown') before comparing price levels "
-        "across symbols. 'split_dividend_additive' (the A-share qfq of Tencent, Eastmoney and AKShare) adjusts "
-        "dividends by shifting the price level rather than scaling it, so it is not on "
-        "the same scale as 'split_dividend'."
+        "Fetch normalized OHLCV price bars (stock, ETF, index, crypto) through the unified data gateway "
+        "rather than direct yfinance/OKX/Tushare scripts; compute on the returned artifacts. "
+        "With a task workspace the bars are also exported to CSV by default (with currency/source metadata, "
+        "row count and checksum). "
+        "Volume units depend on the source: read per-symbol _provenance.volume_unit "
+        "('lots' = 100-share board lots from A-share sources, 'shares' from HK/US sources, "
+        "null = undeclared) before comparing volumes. Price caliber depends on it too: read "
+        "_provenance.adjustment ('raw' / 'split' / 'split_dividend' / 'split_dividend_additive' / 'na' / "
+        "'unknown') before comparing price levels across symbols. 'split_dividend_additive' (the A-share "
+        "qfq of Tencent, Eastmoney, AKShare) shifts the price level for dividends instead of scaling "
+        "it, so it is not on the same scale as 'split_dividend'."
     )
+    catalog_summary = "OHLCV price bars for stocks, ETFs, indexes and crypto from the data gateway; for bulk history use history_data."
     parameters = {
         "type": "object",
         "properties": {
+            "run_dir": {"type": "string", "description": "Workspace for a saved full JSON result usable by quantlib_call; injected in agent sessions."},
+            "export_csv": {
+                "type": "boolean", "default": True,
+                "description": "Default true when run_dir is available. Save a CSV of the returned rows (OHLCV, currency, source, adjustment, sampling flags); no extra fetch. Returns path, columns, rows, checksum. Sampling cap still applies; max_rows=0 for all rows in a bounded window.",
+            },
             "codes": {
                 "type": "array",
                 "items": {"type": "string"},
                 "description": (
-                    'Symbols such as ["AAPL.US"], ["700.HK"], ["TD.TO"], '
-                    '["PNG.V"], or ["BTC-USDT"].'
+                    'Symbols, e.g. ["AAPL.US"], ["700.HK"], ["TD.TO"], '
+                    '["7203.T"], ["SAP.DE"], ["BTC-USDT"].'
                 ),
             },
             "start_date": {
                 "type": "string",
-                "description": "Start date in YYYY-MM-DD format.",
+                "description": "Analysis start, YYYY-MM-DD. The runtime enforces explicit user ranges; put calculation history in warmup_start_date, not here.",
             },
             "end_date": {
                 "type": "string",
-                "description": "End date in YYYY-MM-DD format.",
+                "description": "End date, YYYY-MM-DD.",
+            },
+            "warmup_start_date": {
+                "type": "string",
+                "description": "Earlier YYYY-MM-DD for indicator/rolling-return warmup: returns the prefix through end_date, start_date unchanged. Omit for close snapshots or CSV exports without lookback calculations.",
             },
             "source": {
                 "type": "string",
                 "enum": _SOURCE_ENUM,
                 "description": (
-                    "Data source. 'auto' detects from symbol format with fallback. "
-                    "Use 'gildata' only if the user asks for Gildata quotes; requires a token "
-                    "and the market quotes opt-in, with no fallback in either direction. "
-                    "Use 'longbridge' explicitly for US/HK OHLCV through the "
-                    "Longbridge OpenAPI (requires Longbridge credentials). "
-                    "Free, no key: yfinance/yahoo (US/HK/Canada equities; "
-                    "Canada uses .TO/.V), okx/ccxt/binance "
-                    "(crypto), baostock/tencent/eastmoney/sina/akshare "
-                    "(China A-shares), futu (HK/A via local FutuOpenD), stooq "
-                    "(global EOD), pykrx (Korea KRX daily "
-                    "bars for <CODE>.KS / <CODE>.KQ; needs the optional pykrx "
-                    "package, else Korea falls back to yahoo/yfinance). Key-gated "
-                    "REST: tushare (China A-shares), finnhub/alphavantage/tiingo/fmp "
-                    "(US/global). india_broker: "
-                    "read-only Shoonya/Dhan bars for .NS/.BO. mt5: forex/metals "
-                    "from a local MetaTrader 5 terminal (Windows; e.g. EUR/USD, "
-                    "XAUUSD.FX); tickerall: the same feed hosted, no terminal, "
-                    "any OS. local: your own CSV/Parquet/DuckDB files."
+                    "Data source; 'auto' (default) detects from symbol format with fallback. "
+                    "'gildata' only if the user asks for Gildata quotes (needs a token "
+                    "and the market quotes opt-in; no fallback either way); "
+                    "'longbridge' for US/HK via Longbridge OpenAPI (needs credentials). "
+                    "Free: yfinance/yahoo (US/HK/JP/CA; .T, .TO/.V), "
+                    "okx/ccxt/binance (crypto), baostock/tencent/eastmoney/sina/akshare "
+                    "(A-shares), futu (HK/A via local FutuOpenD), pykrx "
+                    "(KRX daily bars for .KS/.KQ; optional package, else Korea falls back to yahoo). "
+                    "Key-gated: tushare (A-shares), finnhub/alphavantage/tiingo/fmp (US/global). "
+                    "india_broker: read-only Shoonya/Dhan bars for .NS/.BO. "
+                    "mt5: forex/metals from a local MetaTrader 5 terminal (Windows; EUR/USD, XAUUSD.FX). "
+                    "local: your own CSV/Parquet/DuckDB files."
                 ),
                 "default": "auto",
             },
@@ -146,9 +151,14 @@ class MarketDataTool(BaseTool):
                 ),
                 "default": "1D",
             },
+            "adjustment": {
+                "type": "string",
+                "enum": [RAW_ADJUSTMENT],
+                "description": "Omit for each source's default caliber; 'raw' returns only unadjusted bars from sources that can serve them, else an error.",
+            },
             "max_rows": {
                 "type": "integer",
-                "description": "Per-symbol row cap. Use 0 only when the full series is required.",
+                "description": "Per-symbol sampling cap, including saved JSON. For a bounded day of minute bars needed for calculations use 0 on the FIRST call (a small cap saves only sampled rows). Large downloads: history_data.",
                 "default": DEFAULT_MAX_ROWS,
             },
         },
@@ -161,7 +171,8 @@ class MarketDataTool(BaseTool):
 
         Args:
             **kwargs: ``codes``, ``start_date``, ``end_date``, optional
-                ``source``, ``interval``, ``max_rows``, and (internal,
+                ``source``, ``interval``, ``max_rows``, ``adjustment``
+                (``"raw"`` for unadjusted bars only), and (internal,
                 MCP-only) ``loader_resolver`` — the resolver the MCP server
                 injects so its own loader-hook contract is preserved.
 
@@ -190,6 +201,13 @@ class MarketDataTool(BaseTool):
             return _error(
                 f"start_date ({start_date}) must not be after end_date ({end_date})"
             )
+
+        warmup_start = kwargs.get("warmup_start_date")
+        if warmup_start is not None:
+            if not isinstance(warmup_start, str) or not _valid_iso_date(warmup_start):
+                return _error("warmup_start_date must be a YYYY-MM-DD date")
+            if warmup_start >= start_date:
+                return _error("warmup_start_date must precede the analysis start_date")
 
         source = kwargs.get("source", "auto")
         if source not in _SOURCE_ENUM:
@@ -232,16 +250,60 @@ class MarketDataTool(BaseTool):
             # behavior here so both surfaces agree.
             max_rows = DEFAULT_MAX_ROWS
 
+        adjustment = kwargs.get("adjustment")
+        if adjustment is not None and adjustment != RAW_ADJUSTMENT:
+            return _error(f"adjustment must be omitted or {RAW_ADJUSTMENT!r}; got {adjustment!r}")
+
+        export_csv = kwargs.get("export_csv", True)
+        if not isinstance(export_csv, bool):
+            return _error("export_csv must be a boolean")
+        if export_csv and not kwargs.get("run_dir") and "export_csv" not in kwargs:
+            export_csv = False  # Direct legacy callers without an artifact workspace.
+        if export_csv:
+            from src.tools.path_utils import safe_run_dir
+
+            if not kwargs.get("run_dir"):
+                return _error("export_csv requires an authorized run_dir workspace")
+            try:
+                safe_run_dir(str(kwargs["run_dir"]), roots=self.roots)
+            except ValueError as exc:
+                return _error(str(exc))
+
         fetch_kwargs: dict[str, Any] = {
             "codes": codes,
-            "start_date": start_date,
+            "start_date": warmup_start or start_date,
             "end_date": end_date,
             "source": source,
             "interval": normalized_interval,
             "max_rows": max_rows,
             "include_provenance": True,
         }
+        if adjustment is not None:
+            fetch_kwargs["adjustment"] = adjustment
         loader_resolver = kwargs.get("loader_resolver")
         if loader_resolver is not None:
             fetch_kwargs["loader_resolver"] = loader_resolver
-        return fetch_market_data_json(**fetch_kwargs)
+        from src.product.result_artifacts import persist_calculation_result
+        from src.data_gateway.bar_summary import summarize_bars
+
+        payload = json.loads(fetch_market_data_json(**fetch_kwargs))
+        if warmup_start or isinstance(kwargs.get("_user_date_window"), dict):
+            payload["_request_window"] = {
+                "analysis_start": start_date, "analysis_end": end_date,
+                "acquisition_start": warmup_start or start_date, "acquisition_end": end_date,
+                "warmup_start_date": warmup_start,
+            }
+            if isinstance(kwargs.get("_user_date_window"), dict):
+                payload["_request_window"]["normalization"] = kwargs["_user_date_window"]
+        summary = summarize_bars(payload, normalized_interval)
+        if summary:
+            payload["_summary"] = summary
+            payload["_data_layout"] = {
+                "symbol_values": "list of bar objects; sampled values are {rows, returned, truncated, data: [bar objects]}",
+                "metadata_keys": "underscore-prefixed; _provenance is keyed by symbol",
+                "bar_fields": ["trade_date", "open", "high", "low", "close", "volume"],
+            }
+        return persist_calculation_result(
+            json.dumps(payload, ensure_ascii=False), kwargs.get("run_dir"), export_csv=export_csv,
+            roots=self.roots,
+        )

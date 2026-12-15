@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from src.tools.path_utils import FileRoots
+
 import hashlib
 import json
 from pathlib import Path
 from typing import Any, Callable
 
-from src.agent.tools import BaseTool
+from src.agent.tools import BaseTool, FileBoundTool
 from src.goal import AuditRow, EvidenceInput, GoalStatus, GoalStore, RiskTier, StaleGoalError
 from src.goal.context import default_goal_criteria
 from src.tools.path_utils import safe_run_dir
@@ -69,7 +71,7 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _trace_fields_from_runtime(kwargs: dict[str, Any]) -> tuple[str | None, str | None, str | None]:
+def _trace_fields_from_runtime(kwargs: dict[str, Any], *, roots: FileRoots) -> tuple[str | None, str | None, str | None]:
     """Resolve host-injected run metadata into ledger-verifiable evidence fields."""
     run_id = str(kwargs.get("run_id") or "").strip() or None
     artifact_path = str(kwargs.get("artifact_path") or "").strip() or None
@@ -78,7 +80,7 @@ def _trace_fields_from_runtime(kwargs: dict[str, Any]) -> tuple[str | None, str 
     run_dir_raw = str(kwargs.get("run_dir") or "").strip()
     run_dir: Path | None = None
     if run_dir_raw:
-        run_dir = safe_run_dir(run_dir_raw)
+        run_dir = safe_run_dir(run_dir_raw, roots=roots)
         if run_id is None:
             run_id = run_dir.name
 
@@ -108,7 +110,7 @@ def _trace_fields_from_runtime(kwargs: dict[str, Any]) -> tuple[str | None, str 
     return run_id, artifact_path, artifact_hash
 
 
-class _GoalToolBase(BaseTool):
+class _GoalToolBase(FileBoundTool, BaseTool):
     """Shared helpers for local goal tools."""
 
     repeatable = True
@@ -116,6 +118,7 @@ class _GoalToolBase(BaseTool):
     def __init__(
         self,
         *,
+        roots: FileRoots,
         default_session_id: str | None = None,
         store: GoalStore | None = None,
         event_callback: Callable[[str, dict[str, Any]], None] | None = None,
@@ -127,6 +130,7 @@ class _GoalToolBase(BaseTool):
             store: Optional store override for tests.
             event_callback: Optional host callback for live UI updates.
         """
+        super().__init__(roots=roots)
         self._default_session_id = default_session_id
         self._store = store or GoalStore()
         self._event_callback = event_callback
@@ -154,6 +158,7 @@ class StartResearchGoalTool(_GoalToolBase):
         "Use for long-running research tasks, multi-step market analysis, or "
         "evidence-driven conclusions. Research-only; live trading objectives are rejected."
     )
+    catalog_summary = "Start or replace the session's finance research goal for long multi-step analysis; research-only."
     is_readonly = False
     parameters = {
         "type": "object",
@@ -226,10 +231,11 @@ class UpdateResearchGoalStatusTool(_GoalToolBase):
 
     name = "update_research_goal_status"
     description = (
-        "Update the current finance research goal status. Use this to complete, "
-        "cancel, block, pause, or mark a goal as needing more evidence after an audit. "
+        "Move the current finance research goal to another lifecycle status: complete, "
+        "cancel, block, pause, or mark as needing more evidence after an audit. "
         "Completion requires an audit row for every required criterion with verified evidence."
     )
+    catalog_summary = "Complete, cancel, block or pause the current research goal after an audit of its criteria."
     is_readonly = False
     parameters = {
         "type": "object",
@@ -253,7 +259,7 @@ class UpdateResearchGoalStatusTool(_GoalToolBase):
                 "items": {
                     "type": "object",
                     "properties": {
-                        "criterion_id": {"type": "string"},
+                        "criterion_id": {"type": "string", "description": "Criterion id as get_research_goal shows it."},
                         "result": {
                             "type": "string",
                             "enum": [
@@ -263,8 +269,12 @@ class UpdateResearchGoalStatusTool(_GoalToolBase):
                                 "unsatisfied",
                             ],
                         },
-                        "evidence_ids": {"type": "array", "items": {"type": "string"}},
-                        "notes": {"type": "string"},
+                        "evidence_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "evidence_id values (ev_...) from add_goal_evidence that support the result.",
+                        },
+                        "notes": {"type": "string", "description": "Optional note on this criterion."},
                     },
                     "required": ["criterion_id", "result"],
                 },
@@ -324,6 +334,7 @@ class UpdateResearchGoalTool(_GoalToolBase):
         "as research progresses; it keeps the same goal id, criteria, and evidence. "
         "To replace the goal entirely, use start_research_goal instead."
     )
+    catalog_summary = "Reword the current research goal's objective or summary in place; to replace it use start_research_goal."
     is_readonly = False
     parameters = {
         "type": "object",
@@ -388,6 +399,7 @@ class GetResearchGoalTool(_GoalToolBase):
 
     name = "get_research_goal"
     description = "Read the current finance research goal, criteria, claims, and latest evidence."
+    catalog_summary = "Read the current research goal with its criteria, claims and latest evidence."
     parameters = {
         "type": "object",
         "properties": {
@@ -425,12 +437,13 @@ class AddGoalEvidenceTool(_GoalToolBase):
 
     name = "add_goal_evidence"
     description = (
-        "Attach a concise evidence note, artifact reference, or tool result to the current "
-        "research goal. Prefer linking evidence to a criterion by criterion_id or criterion_index. "
+        "Attach an evidence note, artifact reference, or tool result to the current research goal. "
+        "Link it to a criterion by criterion_id or criterion_index where possible. "
         "When the evidence comes from one specific tool result, preserve that result's exact "
         "tool_call_id; the returned evidence_id (ev_...) identifies the goal-ledger row and is "
-        "not a grounding source reference."
+        "not a source of research evidence."
     )
+    catalog_summary = "Attach an evidence note, artifact or tool result to the current research goal, linked to a criterion."
     is_readonly = False
     parameters = {
         "type": "object",
@@ -454,12 +467,12 @@ class AddGoalEvidenceTool(_GoalToolBase):
             "run_id": {"type": "string", "description": "Optional local run id that produced this evidence."},
             "run_dir": {
                 "type": "string",
-                "description": "Optional host-injected current run directory. Omit unless provided by the runtime.",
+                "description": "Host-injected run directory; omit unless the runtime provided it.",
             },
             "tool_call_id": {
                 "type": "string",
                 "description": (
-                    "Optional provenance id of the specific tool result behind this evidence. "
+                    "Provenance id of the tool result behind this evidence. "
                     "When known, copy its tool_call_id verbatim. Never substitute an evidence_id "
                     "(ev_...), tool name, shortened alias, or invented id."
                 ),
@@ -514,9 +527,10 @@ class AddGoalEvidenceTool(_GoalToolBase):
                 if index < 1 or index > len(criteria):
                     return _json_error(f"criterion_index out of range: {index}")
                 criterion_id = str(criteria[index - 1]["criterion_id"])
-            run_id, artifact_path, artifact_hash = _trace_fields_from_runtime(kwargs)
+            run_id, artifact_path, artifact_hash = _trace_fields_from_runtime(kwargs, roots=self.roots)
 
             record = self._store.append_evidence(
+                roots=self.roots,
                 session_id=session_id,
                 goal_id=goal_id,
                 expected_goal_id=expected_goal_id,

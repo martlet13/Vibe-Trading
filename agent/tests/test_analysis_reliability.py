@@ -27,15 +27,15 @@ def test_empty_primary_falls_through_only_for_missing_symbols():
         def fetch(self, codes, *_args, **_kw):
             return {code: _frame() if code == "AAPL.US" else pd.DataFrame() for code in codes}
     class Secondary:
-        name = "stooq"
+        name = "sina"
         def fetch(self, codes, *_args, **_kw):
             calls.append(codes)
             return {code: _frame(2) for code in codes}
     result = fetch_market_data(codes=["AAPL.US", "MSFT.US"], start_date="2025-01-01", end_date="2026-01-01", include_provenance=True,
-        loader_resolver=lambda name: {"yahoo": Primary, "stooq": Secondary}[name])
+        loader_resolver=lambda name: {"yahoo": Primary, "sina": Secondary}[name])
     assert calls == [["MSFT.US"]]
     assert "_unresolved" not in result
-    assert result["_provenance"]["MSFT.US"]["source"] == "stooq"
+    assert result["_provenance"]["MSFT.US"]["source"] == "sina"
     assert result["_provenance"]["AAPL.US"]["source"] == "yahoo"
 
 
@@ -57,10 +57,10 @@ def test_failed_chat_data_names_attempts_without_raw_exception():
         def fetch(self, *_args, **_kw):
             raise RuntimeError("private /path and credentials")
     output = json.loads(fetch_market_data_json(codes=["AAPL.US"], start_date="2025-01-01", end_date="2026-01-01",
-        loader_resolver=lambda _: Broken, fallback_chain_provider=lambda _: ["yahoo", "stooq"]))
+        loader_resolver=lambda _: Broken, fallback_chain_provider=lambda _: ["yahoo", "sina"]))
     assert output["error_code"] == "no_market_data"
     assert output["_diagnostics"]["AAPL.US"]["attempts"] == [
-        {"source": "yahoo", "reason": "fetch_failed"}, {"source": "stooq", "reason": "fetch_failed"}]
+        {"source": "yahoo", "reason": "fetch_failed"}, {"source": "sina", "reason": "fetch_failed"}]
     assert "private" not in json.dumps(output)
 
 
@@ -148,19 +148,23 @@ def test_readiness_snapshots_and_single_asset_validation():
 
 @pytest.mark.parametrize("token,ready", [("", False), (" \t\n", False), ("synthetic-token", True)])
 def test_alpha_readiness_requires_a_nonblank_tushare_token(monkeypatch, token, ready):
-    from src.config import accessor
+    import importlib.util
 
-    config = accessor.get_env_config()
+    from src.factors.universes import csi300
+
+    # Patch where csi300.readiness reads them: its module-level get_env_config
+    # and importlib.util.find_spec.
+    config = csi300.get_env_config()
     config = config.model_copy(update={"data": config.data.model_copy(update={"tushare_token": token})})
-    monkeypatch.setattr(accessor, "get_env_config", lambda: config)
-    find_spec = alpha_routes.importlib.util.find_spec
+    monkeypatch.setattr(csi300, "get_env_config", lambda: config)
+    find_spec = importlib.util.find_spec
     monkeypatch.setattr(
-        alpha_routes.importlib.util, "find_spec",
+        importlib.util, "find_spec",
         lambda name: object() if name == "tushare" else find_spec(name),
     )
     client = TestClient(api_server.app, client=("127.0.0.1", 50000))
     status = client.get("/alpha/readiness").json()["universes"]["csi300"]
-    assert status == {"ready": ready, "reason": "tushare_ready" if ready else "tushare_token_missing"}
+    assert status == {"ready": ready, "reason": "tushare_ready" if ready else "tushare_token_missing", "metadata_tag": "equity_cn"}
 
 
 def test_lost_submission_response_reuses_job_and_refuses_changed_parameters(monkeypatch):
@@ -179,29 +183,29 @@ def test_lost_submission_response_reuses_job_and_refuses_changed_parameters(monk
 
 
 def test_factor_data_falls_back_and_names_unserved_members(monkeypatch):
-    from src.tools import alpha_bench_tool as tool
-    monkeypatch.setattr(tool, "_fetch_sp500_constituents", lambda: (["AAPL", "MSFT", "MISSING"], {}))
+    from src.factors.universes import sp500
+    monkeypatch.setattr(sp500, "fetch_constituents", lambda: (["AAPL", "MSFT", "MISSING"], {}))
     class Primary:
         name = "yahoo"
         def fetch(self, codes, *_args, **_kw):
             return {code: pd.DataFrame() for code in codes}
     class Secondary:
-        name = "stooq"
+        name = "sina"
         def fetch(self, codes, *_args, **_kw):
             return {code: _frame() for code in codes if code != "MISSING.US"}
     def resolve(name):
-        return {"yahoo": Primary, "stooq": Secondary}.get(name, Primary)
+        return {"yahoo": Primary, "sina": Secondary}.get(name, Primary)
     monkeypatch.setattr("src.market_data.get_loader", resolve)
-    panel = tool._load_sp500_panel("2025-01-01", "2026-01-01")
+    panel = sp500.load_panel("2025-01-01", "2026-01-01")
     assert set(panel["close"].columns) == {"AAPL.US", "MSFT.US"}
     assert panel["_meta"]["missing_instruments"] == ["MISSING.US"]
-    assert panel["_meta"]["price_sources"] == ["stooq"]
+    assert panel["_meta"]["price_sources"] == ["sina"]
     assert panel["_meta"]["survivorship_bias"] is True
 
 
 def test_fundamental_factor_dependencies_are_loaded_at_filing_time(monkeypatch):
     from types import SimpleNamespace
-    from src.tools.alpha_bench_tool import _prepare_bench_panel
+    from src.factors.universes.registry import enrich_panel
     frame = pd.concat([_frame()["close"], _frame(2)["close"]], axis=1)
     frame.columns = ["AAPL.US", "MSFT.US"]
     frame.iloc[0] = np.nan
@@ -209,24 +213,24 @@ def test_fundamental_factor_dependencies_are_loaded_at_filing_time(monkeypatch):
     monkeypatch.setattr("backtest.loaders.fundamentals_loader.load_fundamental_panel", loader)
     registry = SimpleNamespace(get=lambda _: SimpleNamespace(meta={"columns_required": ["close", "fund:net_income", "fund:shares_diluted"]}))
     prices = {"close": frame.copy()}
-    result = _prepare_bench_panel(registry, ["fundamental_earnings_yield"], prices, "sp500", "2025-2025")
+    result = enrich_panel(registry, ["fundamental_earnings_yield"], prices, "sp500", "2025-01-01", "2025-12-31")
     assert loader.call_args.kwargs["pit"] is True
     assert loader.call_args.kwargs["fields"] == ["net_income", "shares_diluted"]
     assert result["fund:net_income"].iloc[0].isna().all()
     assert "fund:net_income" not in prices
     with pytest.raises(ValueError, match="SEC US filings"):
-        _prepare_bench_panel(registry, ["fundamental_earnings_yield"], prices, "csi300", "2025-2025")
+        enrich_panel(registry, ["fundamental_earnings_yield"], prices, "csi300", "2025-01-01", "2025-12-31")
 
 
 def test_empty_financial_input_does_not_become_a_factor_signal(monkeypatch):
     from types import SimpleNamespace
-    from src.tools.alpha_bench_tool import _prepare_bench_panel
+    from src.factors.universes.registry import enrich_panel
     frame = pd.concat([_frame()["close"], _frame(2)["close"]], axis=1)
     loader = Mock(return_value={"net_income": frame * np.nan})
     monkeypatch.setattr("backtest.loaders.fundamentals_loader.load_fundamental_panel", loader)
     registry = SimpleNamespace(get=lambda _: SimpleNamespace(meta={"columns_required": ["fund:net_income"]}))
     with pytest.raises(RuntimeError, match="fewer than two stocks"):
-        _prepare_bench_panel(registry, ["fund"], {"close": frame}, "sp500", "2025-2025")
+        enrich_panel(registry, ["fund"], {"close": frame}, "sp500", "2025-01-01", "2025-12-31")
 
 
 def test_substituted_loader_is_not_repeated_or_misnamed():
@@ -236,17 +240,17 @@ def test_substituted_loader_is_not_repeated_or_misnamed():
         def fetch(self, *_args, **_kw):
             calls.append("yahoo")
             raise RuntimeError("network failure")
-    class Stooq:
-        name = "stooq"
+    class Sina:
+        name = "sina"
         def fetch(self, *_args, **_kw):
-            calls.append("stooq")
+            calls.append("sina")
             return {}
     result = fetch_market_data(codes=["005930.KS"], start_date="2025-01-01", end_date="2026-01-01",
-        loader_resolver=lambda name: Stooq if name == "stooq" else Yahoo,
-        fallback_chain_provider=lambda _: ["pykrx", "yahoo", "stooq"])
-    assert calls == ["yahoo", "stooq"]
+        loader_resolver=lambda name: Sina if name == "sina" else Yahoo,
+        fallback_chain_provider=lambda _: ["pykrx", "yahoo", "sina"])
+    assert calls == ["yahoo", "sina"]
     assert result["_diagnostics"]["005930.KS"]["attempts"] == [
-        {"source": "yahoo", "reason": "fetch_failed"}, {"source": "stooq", "reason": "no_data"}]
+        {"source": "yahoo", "reason": "fetch_failed"}, {"source": "sina", "reason": "no_data"}]
 
 
 def test_correlation_honors_the_configured_source_order(monkeypatch):
@@ -288,6 +292,6 @@ def test_empty_after_resampling_does_not_stop_fallback(monkeypatch):
     primary_value = _frame(1).iloc[0, 0]
     monkeypatch.setattr("backtest.loaders.base.resample_bars", lambda frame, _: pd.DataFrame() if frame.iloc[0, 0] == primary_value else frame)
     result = fetch_market_data(codes=["AAPL.US"], start_date="2025-01-01", end_date="2026-01-01", interval="1M",
-        loader_resolver=lambda name: Primary if name == "yahoo" else Secondary, fallback_chain_provider=lambda _: ["yahoo", "stooq"])
+        loader_resolver=lambda name: Primary if name == "yahoo" else Secondary, fallback_chain_provider=lambda _: ["yahoo", "sina"])
     assert result["AAPL.US"]
     assert "_unresolved" not in result

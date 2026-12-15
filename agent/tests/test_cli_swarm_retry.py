@@ -2,122 +2,57 @@
 
 from __future__ import annotations
 
-import sys
-from types import ModuleType, SimpleNamespace
+import cli.commands.desk_runtime as _cmd_desk_runtime
+
 from unittest.mock import patch
 
 import pytest
 
 
 def test_swarm_retry_dispatches_full_retry_by_default() -> None:
-    from cli._legacy import EXIT_SUCCESS, main
+    from cli.commands.common import EXIT_SUCCESS
+    from cli.commands.dispatch import main
 
-    with patch("cli._legacy.cmd_swarm_retry_live", return_value=0) as retry:
-        rc = main(["--swarm-retry", "run-123"])
+    with patch('cli.commands.desk_runtime.cmd_desk_retry_live', return_value=0) as retry:
+        rc = main(["desk", "retry", "run-123"])
 
     assert rc == EXIT_SUCCESS
     retry.assert_called_once_with("run-123", resume=False)
 
 
 def test_swarm_retry_dispatches_resume_opt_in() -> None:
-    from cli._legacy import EXIT_SUCCESS, main
+    from cli.commands.common import EXIT_SUCCESS
+    from cli.commands.dispatch import main
 
-    with patch("cli._legacy.cmd_swarm_retry_live", return_value=0) as retry:
-        rc = main(["--swarm-retry", "run-123", "--swarm-resume"])
+    with patch('cli.commands.desk_runtime.cmd_desk_retry_live', return_value=0) as retry:
+        rc = main(["desk", "retry", "run-123", "--resume"])
 
     assert rc == EXIT_SUCCESS
     retry.assert_called_once_with("run-123", resume=True)
 
 
 def test_swarm_resume_requires_retry_id(capsys: pytest.CaptureFixture[str]) -> None:
-    from cli._legacy import EXIT_USAGE_ERROR, main
+    from cli.commands.common import EXIT_USAGE_ERROR
+    from cli.commands.dispatch import main
 
-    rc = main(["--swarm-resume"])
-
-    assert rc == EXIT_USAGE_ERROR
-    assert "requires --swarm-retry" in capsys.readouterr().out
+    assert main(["desk", "retry", "--resume"]) == EXIT_USAGE_ERROR
 
 
 def test_swarm_retry_slash_command_accepts_resume_opt_in() -> None:
-    from cli._legacy import _handle_swarm_command
+    from cli.commands.desk_slash import dispatch
 
-    with patch("cli._legacy.cmd_swarm_retry_live") as retry:
-        _handle_swarm_command("retry run-123 --resume")
+    with patch('cli.commands.desk_runtime.cmd_desk_retry_live') as retry:
+        dispatch("retry run-123 --resume")
 
     retry.assert_called_once_with("run-123", resume=True)
 
 
-def test_swarm_retry_passes_prior_run_only_for_resume(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from cli import _legacy
-
-    captured: dict[str, object] = {}
-    status = SimpleNamespace(running="running", failed="failed", cancelled="cancelled")
-    prior = SimpleNamespace(
-        id="run-failed",
-        status=status.failed,
-        preset_name="demo",
-        user_vars={"ticker": "AAPL"},
-    )
-
-    class FakeStore:
-        def __init__(self, *, base_dir) -> None:
-            captured["base_dir"] = base_dir
-
-        def load_run(self, run_id):
-            assert run_id == "run-failed"
-            return prior
-
-        def reconcile_run(self, run, *, write):
-            assert run is prior
-            assert write is True
-            return prior
-
-    class FakeRuntime:
-        def __init__(self, *, store, agent_config) -> None:
-            captured["store"] = store
-            captured["agent_config"] = agent_config
-
-        def start_run(self, preset_name, variables, **kwargs):
-            captured["preset_name"] = preset_name
-            captured["variables"] = variables
-            captured.update(kwargs)
-            return SimpleNamespace(id="run-retry")
-
-    swarm_package = ModuleType("src.swarm")
-    swarm_package.__path__ = []  # type: ignore[attr-defined]
-    models_module = ModuleType("src.swarm.models")
-    models_module.RunStatus = status
-    runtime_module = ModuleType("src.swarm.runtime")
-    runtime_module.SwarmRuntime = FakeRuntime
-    store_module = ModuleType("src.swarm.store")
-    store_module.SwarmStore = FakeStore
-
-    monkeypatch.setitem(sys.modules, "src.swarm", swarm_package)
-    monkeypatch.setitem(sys.modules, "src.swarm.models", models_module)
-    monkeypatch.setitem(sys.modules, "src.swarm.runtime", runtime_module)
-    monkeypatch.setitem(sys.modules, "src.swarm.store", store_module)
-    monkeypatch.setattr("src.config.load_swarm_agent_config", lambda: {"agents": []})
-    monkeypatch.setattr(_legacy, "_watch_swarm_run", lambda *args: 0)
-
-    assert _legacy.cmd_swarm_retry_live("run-failed", resume=True) == 0
-    assert captured["preset_name"] == "demo"
-    assert captured["resume_from"] is not None
-    assert captured["resume_from"].id == "run-failed"
-
-
-def test_swarm_dashboard_marks_resumed_task_as_kept() -> None:
-    from cli._legacy import _SwarmDashboard
-
-    dashboard = _SwarmDashboard("demo", "run-retry")
-    dashboard.handle_event(
-        SimpleNamespace(
-            agent_id="analyst",
-            type="task_resumed",
-            data={"source_run_id": "run-failed"},
-        )
-    )
-
-    assert dashboard.agents["analyst"]["status"] == "resumed"
-    assert dashboard.agents["analyst"]["tool"] == "kept"
+@pytest.mark.parametrize("resume", [False, True])
+def test_cli_uses_the_shared_desk_retry_handler(resume):
+    with patch("src.desk.checkpoint.retry_run", return_value="new") as retry, (
+        patch.object(_cmd_desk_runtime, "_wait_for_desk", return_value=0)
+    ) as wait:
+        assert _cmd_desk_runtime.cmd_desk_retry_live("old", resume=resume) == 0
+    assert retry.call_args.args[1] == "old"
+    assert retry.call_args.kwargs == {"resume": resume}
+    wait.assert_called_once_with("new")

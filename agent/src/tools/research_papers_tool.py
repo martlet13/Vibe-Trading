@@ -71,6 +71,7 @@ from typing import Any, NamedTuple
 from xml.etree import ElementTree
 
 from backtest.loaders._http import resolve_min_interval, throttled_get
+from src.data_gateway.reads import public_data_read
 from src.agent.tools import BaseTool
 from src.config.accessor import get_env_config
 
@@ -1462,23 +1463,22 @@ class ResearchPapersTool(BaseTool):
     """Search academic finance papers and convert them into factor briefs."""
 
     name = "research_papers"
+    background_safe = True
     repeatable = True
     description = (
-        "Search academic finance/ML papers and turn a paper into a FACTOR BRIEF "
-        "that feeds our own factor loop. Sources: arxiv (preprints, q-fin/cs.LG) "
-        "and openalex (published journal literature, incl. the classic factor "
-        "papers arXiv does not have). mode='search' finds papers by topic / "
-        "category / date window; mode='read' returns the structured record for "
-        "specific ids PLUS a factor_brief extracting the proposed signal, the "
-        "input data it needs, the claimed backtest window and market, the "
-        "claimed performance, and falsifiable reproduction checks. Extraction is "
-        "evidence-only: every value quotes the sentence it came from, and "
-        "anything the paper does not state is returned as 'not stated in "
-        "source' — never inferred. Only the abstract is available, never the "
-        "full text, and claimed performance is the PAPER's claim, not our "
-        'backtest result. Example: {"mode": "search", "source": "arxiv", '
-        '"query": "cross-sectional momentum", "categories": ["q-fin.PM"], '
-        '"start_date": "2024-01-01"}.'
+        "Search academic finance/ML papers (arxiv preprints; openalex journal literature, including "
+        "classic factor papers) and turn one into a FACTOR BRIEF for our own factor loop. "
+        "mode='search' finds papers by topic / category / date window; mode='read' returns the "
+        "record for specific ids PLUS a factor_brief: proposed signal, input data needed, claimed "
+        "backtest window and market, claimed performance, and falsifiable reproduction checks. "
+        "Extraction is evidence-only: every value quotes its source sentence, and anything the paper "
+        "does not state is returned as 'not stated in source', never inferred. Only the abstract is "
+        "available, never the full text; claimed performance is the PAPER's claim, not our backtest "
+        "result."
+    )
+    catalog_summary = (
+        "Search arXiv and OpenAlex finance/ML papers, or read specific papers into an "
+        "evidence-only factor brief."
     )
     parameters = {
         "type": "object",
@@ -1486,37 +1486,30 @@ class ResearchPapersTool(BaseTool):
             "mode": {
                 "type": "string",
                 "enum": list(_MODES),
-                "description": (
-                    "'search' to find papers; 'read' to fetch specific ids and "
-                    "get the factor_brief for each."
-                ),
+                "description": "'search' finds papers; 'read' fetches paper_ids and returns each factor_brief.",
             },
             "source": {
                 "type": "string",
                 "enum": list(_SOURCES),
                 "description": (
-                    "'arxiv' = preprints (q-fin.*, cs.LG, stat.ML). 'openalex' = "
-                    "published journal literature; ~1 in 5 OpenAlex records has "
-                    "no abstract, and those yield no extraction."
+                    "'arxiv' = preprints (q-fin.*, cs.LG, stat.ML); 'openalex' = published "
+                    "journals (~1 in 5 records lacks an abstract and yields no extraction)."
                 ),
                 "default": "arxiv",
             },
             "query": {
                 "type": "string",
                 "description": (
-                    "Topic. On arXiv this is matched as an EXACT PHRASE against "
-                    "title and abstract, so keep it to 2-4 words ('momentum "
-                    "crash', 'limit order book'), not a sentence; if the phrase "
-                    "finds nothing the terms are retried AND-ed and query_mode "
-                    "says 'all_terms'. OpenAlex runs its own full-text search."
+                    "Topic. arXiv matches an EXACT PHRASE in title/abstract, so use 2-4 words "
+                    "('momentum crash'), not a sentence; if nothing matches the terms are retried "
+                    "AND-ed and query_mode says 'all_terms'. OpenAlex runs full-text search."
                 ),
             },
             "categories": {
                 "type": "array",
                 "items": {"type": "string"},
                 "description": (
-                    'arXiv categories, OR-ed, e.g. ["q-fin.PM", "q-fin.ST", '
-                    '"q-fin.TR", "cs.LG"]. Ignored for source=openalex.'
+                    'arXiv categories, OR-ed, e.g. ["q-fin.PM", "cs.LG"]. Ignored for openalex.'
                 ),
             },
             "start_date": {
@@ -1529,15 +1522,15 @@ class ResearchPapersTool(BaseTool):
             },
             "max_results": {
                 "type": "integer",
-                "description": f"Rows to return for mode='search' (1-{_MAX_RESULTS}).",
+                "description": f"Rows for mode='search' (1-{_MAX_RESULTS}).",
                 "default": _DEFAULT_MAX_RESULTS,
             },
             "sort_by": {
                 "type": "string",
                 "enum": list(_SORTS),
                 "description": (
-                    "'relevance' needs a query. 'submitted'/'updated' sort "
-                    "newest first (OpenAlex sorts by publication date for both)."
+                    "'relevance' needs a query; 'submitted'/'updated' sort newest first "
+                    "(OpenAlex: publication date)."
                 ),
                 "default": "relevance",
             },
@@ -1545,15 +1538,15 @@ class ResearchPapersTool(BaseTool):
                 "type": "array",
                 "items": {"type": "string"},
                 "description": (
-                    f"For mode='read' (max {_MAX_READ_IDS}). arXiv ids like "
-                    '"2607.27461" or "2607.27461v1"; OpenAlex work ids like '
-                    '"W3021190191" or a DOI URL.'
+                    f"mode='read' only (max {_MAX_READ_IDS}): arXiv ids (\"2607.27461\", "
+                    '"2607.27461v1"), OpenAlex ids ("W3021190191") or a DOI URL.'
                 ),
             },
         },
         "required": ["mode"],
     }
 
+    @public_data_read()
     def execute(self, **kwargs: Any) -> str:
         """Search papers or read specific ids and emit factor briefs.
 

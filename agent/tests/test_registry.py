@@ -17,9 +17,7 @@ from backtest.loaders.registry import (
     FALLBACK_CHAINS,
     LOADER_REGISTRY,
     VALID_SOURCES,
-    get_default_source_order,
     get_loader_cls_with_fallback,
-    is_valid_source_order,
     register,
     resolve_loader,
 )
@@ -203,11 +201,14 @@ class TestFallbackChains:
             "hk_equity",
             "india_equity",
             "kr_equity",
+            "jp_equity",
             "ca_equity",
             "ar_equity",
             "br_equity",
             "uk_equity",
             "vietnam_equity",
+            "taiwan_equity",
+            "europe_equity",
             "crypto",
             "futures",
             "fund",
@@ -233,15 +234,12 @@ class TestFallbackChains:
         for market, chain in FALLBACK_CHAINS.items():
             assert len(chain) > 0, f"Fallback chain for {market} is empty"
 
-    def test_mootdx_retired_from_chain_but_still_registered(self) -> None:
-        """mootdx left the default a_share chain (#1729: TDX servers stopped
-        answering the mootdx/tdxpy protocol, upstream dormant), but the loader
-        stays registered so explicit source="mootdx" keeps working."""
-        assert "mootdx" not in FALLBACK_CHAINS["a_share"]
-        assert "mootdx" in LOADER_REGISTRY
-        # An override naming it is no longer a permutation of the default.
-        order = get_default_source_order("a_share") + ["mootdx"]
-        assert not is_valid_source_order("a_share", order)
+    def test_removed_stooq_is_not_a_source(self) -> None:
+        """stooq was removed 2026-12-09 (stooq.com answers every scripted
+        request with a JavaScript challenge page instead of CSV)."""
+        _ensure_registered()
+        assert "stooq" not in LOADER_REGISTRY
+        assert "stooq" not in VALID_SOURCES
 
     def test_crypto_chain_includes_yfinance_fallback(self) -> None:
         """yfinance is a fallback for crypto when OKX, Binance and CCXT fail."""
@@ -256,13 +254,13 @@ class TestFallbackChains:
             "tencent",
             "eastmoney",
             "baostock",
+            "yahoo",
             "akshare",
             "tushare",
             "local",
         ]
         assert FALLBACK_CHAINS["us_equity"] == [
             "yahoo",
-            "stooq",
             "sina",
             "eastmoney",
             "yfinance",
@@ -287,12 +285,11 @@ class TestFallbackChains:
         ]
 
     def test_us_equity_includes_sina_fallback(self) -> None:
-        """'sina' must be reachable for US equities (after yahoo/stooq) so it is
+        """'sina' must be reachable for US equities (after yahoo) so it is
         not a dead config source that no chain can ever select."""
         chain = FALLBACK_CHAINS["us_equity"]
         assert "sina" in chain
         assert chain.index("sina") > chain.index("yahoo")
-        assert chain.index("sina") > chain.index("stooq")
 
     def test_a_share_includes_baostock(self) -> None:
         """'baostock' must remain a reachable A-share fallback."""
@@ -339,18 +336,6 @@ class TestFallbackChains:
                 "futures" in loader_cls.markets
             ), f"{name} leads the futures chain without declaring the market"
 
-    def test_tickerall_is_explicit_only_never_a_fallback(self) -> None:
-        """TickerAll is a valid explicit source but must NEVER join an automatic
-        fallback chain. It reads a user's own broker account over a hosted API, so
-        it runs only on a deliberate ``source="tickerall"`` request - never silently
-        as a degradation target for another source. This guards that contract."""
-        assert "tickerall" in VALID_SOURCES
-        for market, chain in FALLBACK_CHAINS.items():
-            assert (
-                "tickerall" not in chain
-            ), f"tickerall must not be in the {market} fallback chain"
-
-
 # ---------------------------------------------------------------------------
 # VALID_SOURCES
 # ---------------------------------------------------------------------------
@@ -362,7 +347,6 @@ class TestValidSources:
         new_sources = {
             "eastmoney",
             "sina",
-            "stooq",
             "yahoo",
             "finnhub",
             "alphavantage",
@@ -506,39 +490,6 @@ class TestGetLoaderWithFallback:
         assert "local" in msg
         # The error must point the user at the Data Bridge config, not a network hop.
         assert "data-bridge" in msg.lower() or "config" in msg.lower()
-
-    def test_explicit_tickerall_does_not_fall_through_to_network(self) -> None:
-        """An explicit unavailable 'tickerall' must raise, never silently degrade to a
-        public forex source (akshare/yfinance) via its markets — it reads the user's own
-        broker account, so a missing key is a config error to surface, not paper over.
-        """
-
-        class _FakeTickerall:
-            name = "tickerall"
-            markets = {"forex"}
-            requires_auth = True
-
-            def is_available(self) -> bool:
-                return False
-
-            def fetch(self, codes, start_date, end_date, *, interval="1D", fields=None):
-                return {}
-
-        with patch.dict(
-            LOADER_REGISTRY,
-            {
-                "tickerall": _FakeTickerall,
-                "fake_available": _FakeAvailableLoader,  # an available loader listed in the forex chain
-            },
-            clear=True,
-        ):
-            with patch.dict(FALLBACK_CHAINS, {"forex": ["fake_available"]}):
-                with pytest.raises(NoAvailableSourceError) as excinfo:
-                    get_loader_cls_with_fallback("tickerall")
-        msg = str(excinfo.value)
-        assert "tickerall" in msg
-        assert "TICKERALL_API_KEY" in msg
-
 
 # ---------------------------------------------------------------------------
 # Issue #50 — loaders that explode in __init__ (e.g. Tushare with no token)

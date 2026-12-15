@@ -16,6 +16,12 @@ from typing import Any
 
 from src.agent.tools import BaseTool
 from src.factors.compare_runner import SORT_KEYS, compare_alphas
+from src.factors.universes.registry import (
+    FUNDAMENTAL_PREFIX,
+    fundamental_keys,
+    panel_universe_keys,
+    single_asset_keys,
+)
 
 
 def _coerce_ids(raw: Any) -> list[str]:
@@ -48,10 +54,11 @@ class AlphaCompareTool(BaseTool):
     description = (
         "Compare a hand-picked set of Alpha Zoo alphas (alpha_ids, >= 2) "
         "head-to-head on a universe over a period. Benches only the named "
-        "alphas — not the whole zoo — then ranks them by IC mean/std, IR, "
+        "alphas, not the whole zoo, then ranks them by IC mean/std, IR, "
         "IC-positive ratio and sample count, with each alpha's gap to the "
-        "leader. Returns the ranking + a winner; no per-stock per-date payloads."
+        "leader. Returns the ranking and a winner; no per-stock per-date payloads."
     )
+    catalog_summary = "Rank two or more named Alpha Zoo alphas head-to-head by IC/IR; to bench a whole zoo use alpha_bench."
     parameters = {
         "type": "object",
         "properties": {
@@ -63,7 +70,11 @@ class AlphaCompareTool(BaseTool):
             },
             "universe": {
                 "type": "string",
-                "description": "csi300 | sp500 | btc-usdt.",
+                "description": (
+                    f"{' | '.join(panel_universe_keys())}. {', '.join(single_asset_keys())} is "
+                    "single-asset and is rejected before data loading. csi300 needs TUSHARE_TOKEN; "
+                    f"{FUNDAMENTAL_PREFIX}* alphas require {', '.join(fundamental_keys())}."
+                ),
             },
             "period": {
                 "type": "string",

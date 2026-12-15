@@ -171,15 +171,9 @@ class TestEnvConfigDefaults:
 
     def test_swarm_defaults(self) -> None:
         c = EnvConfig()
-        assert c.swarm.swarm_worker_timeout == 300
-        assert c.swarm.swarm_worker_max_iter == 50
         assert c.swarm.swarm_max_workers == 4
-        assert c.swarm.swarm_timeout == 1800
+        assert c.swarm.swarm_handoff_max_file_bytes == 64 * 1024 * 1024
         assert c.swarm.swarm_heartbeat_interval_s == 3.0
-        assert c.swarm.swarm_stream_retry_delay_s == 1.0
-        assert c.swarm.swarm_worker_retry_base_delay_s == 1.0
-        assert c.swarm.swarm_worker_retry_max_delay_s == 30.0
-        assert c.swarm.swarm_grounding_max_symbols == 8
 
     def test_agent_tuning_defaults(self) -> None:
         c = EnvConfig()
@@ -193,7 +187,7 @@ class TestEnvConfigDefaults:
         assert c.agent_tuning.vibe_trading_sse_timeout == 90
         assert c.agent_tuning.content_filter_warning_threshold == 0.05
         assert c.agent_tuning.vibe_trading_enable_advisory is False
-        assert c.agent_tuning.vibe_trading_enable_scheduler is False
+        assert c.agent_tuning.vibe_trading_enable_scheduler is True
         assert c.agent_tuning.vibe_contextual_identity_constraints is True
         assert c.agent_tuning.vibe_trading_scheduler_max_consecutive_failures == 3
         assert c.agent_tuning.vibe_trading_scheduler_retry_base_delay_ms == 60_000
@@ -202,7 +196,6 @@ class TestEnvConfigDefaults:
         assert c.agent_tuning.vibe_trading_disable_bottleneck is False
         assert c.agent_tuning.vibe_trading_bench_workers == 0
         assert c.agent_tuning.vibe_trading_search_backends == ""
-        assert c.agent_tuning.vibe_trading_search_parallel is False
         assert c.agent_tuning.vibe_trading_search_bing_fallback is True
 
     def test_path_defaults(self) -> None:
@@ -247,7 +240,7 @@ class TestEnvConfigTypeCoercion:
     def test_invalid_optional_int_falls_back_to_default(self, monkeypatch: pytest.MonkeyPatch, value: str) -> None:
         monkeypatch.setenv("ANTHROPIC_MAX_TOKENS", value)
         c = EnvConfig()
-        assert c.llm.anthropic_max_tokens is None
+        assert c.llm.anthropic_max_tokens == 16384
 
     def test_valid_optional_int_is_coerced(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("ANTHROPIC_MAX_TOKENS", "4096")

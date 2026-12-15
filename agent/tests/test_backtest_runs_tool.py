@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+from src.tools.path_utils import FileRoots
+from src.config.accessor import get_env_config
+
+
 import hashlib
 import json
+import shutil
 from pathlib import Path
 
 import pytest
 
+from src.product.tool_results import _archive_backtest_result
 from src.tools import backtest_runs_tool
 from src.tools.backtest_runs_tool import BacktestRunsTool, list_backtest_runs
 from src.tools.run_artifact_tool import read_run_artifact
@@ -61,7 +67,7 @@ def runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def _list(current: Path | None = None, **kwargs) -> dict:
     return json.loads(
-        list_backtest_runs(current_run_dir=str(current) if current else None, **kwargs)
+        list_backtest_runs(roots=FileRoots.from_config(get_env_config().api), current_run_dir=str(current) if current else None, **kwargs)
     )
 
 
@@ -86,7 +92,7 @@ def test_previous_turn_is_found_and_readable_without_rerun(runs: Path) -> None:
     }
     assert "unfilled_plan_rejections_by_symbol" not in by_name["b"]
     # The returned run_dir is what read_run_artifact takes.
-    assert json.loads(read_run_artifact(by_name["a"]["run_dir"], "metrics"))[
+    assert json.loads(read_run_artifact(by_name["a"]["run_dir"], "metrics", roots=FileRoots.from_config(get_env_config().api)))[
         "rows"
     ] == [[0.1, 1.25]]
 
@@ -99,6 +105,26 @@ def test_archived_copy_at_the_turn_root_is_not_listed_twice(runs: Path) -> None:
     assert {b["name"] for b in _list(scope="all")["runs"][0]["backtests"]} == {".", "a"}
     (turn / ".archived_backtest.json").write_text("{}", encoding="utf-8")
     assert {b["name"] for b in _list(scope="all")["runs"][0]["backtests"]} == {"a"}
+
+
+@pytest.mark.parametrize("layout", ["direct", "nested", "removed"])
+def test_an_archived_backtest_is_listed_once_wherever_its_source_went(
+    runs: Path, layout: str
+) -> None:
+    """#2554: only a listed direct child that IS the archived source hides the root copy."""
+    roots = FileRoots.from_config(get_env_config().api)
+    turn = _turn(runs, "20261026_100000_aaaaaa", subs=())
+    source = turn / ("variant-a" if layout == "direct" else "experiments/variant-a")
+    _write_backtest(source)
+    assert _archive_backtest_result(json.dumps({"run_dir": str(source)}), str(turn), roots=roots)
+    if layout == "removed":
+        shutil.rmtree(turn / "experiments")
+
+    backtests = _list(scope="all", run_id=turn.name)["runs"][0]["backtests"]
+
+    expected = "variant-a" if layout == "direct" else "."
+    assert [b["name"] for b in backtests] == [expected]
+    assert json.loads(read_run_artifact(backtests[0]["run_dir"], "metrics", roots=roots))["rows"] == [[0.1, 1.25]]
 
 
 def test_session_scope_excludes_other_sessions_and_the_active_run(runs: Path) -> None:
@@ -206,13 +232,13 @@ def test_run_outside_allowed_roots_is_skipped(runs: Path, monkeypatch) -> None:
     monkeypatch.setattr(
         backtest_runs_tool,
         "safe_run_dir",
-        lambda p: (_ for _ in ()).throw(ValueError("outside")),
+        lambda p, *, roots: (_ for _ in ()).throw(ValueError("outside")),
     )
     assert _list(scope="all")["runs"] == []
 
 
 def test_tool_contract(runs: Path) -> None:
-    tool = BacktestRunsTool()
+    tool = BacktestRunsTool(roots=FileRoots.from_config(get_env_config().api))
     assert (
         tool.name == "list_backtest_runs"
         and tool.is_readonly
@@ -225,7 +251,7 @@ def test_tool_contract(runs: Path) -> None:
 
 def test_a_large_rejection_map_cannot_overflow_the_first_page(runs: Path) -> None:
     _turn(runs, "20261026_100000_aaaaaa", rejections={f"SYMBOL{i}": {"blocked": 15} for i in range(2000)})
-    output = list_backtest_runs(scope="all")
+    output = list_backtest_runs(roots=FileRoots.from_config(get_env_config().api), scope="all")
     assert len(output) <= backtest_runs_tool.TOOL_RESULT_LIMIT
     entry = json.loads(output)["runs"][0]["backtests"][0]
     assert entry["unfilled_plan_rejections_by_symbol_omitted"] is True

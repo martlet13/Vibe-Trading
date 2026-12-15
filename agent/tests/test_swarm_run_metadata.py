@@ -10,13 +10,13 @@ re-read by ``SwarmStore.list_runs`` after this change.
 
 from __future__ import annotations
 
+
+
+from src.providers.registry import provider_names
+
 import pytest
 
-import src.providers.llm as llm_mod
-from src.config.accessor import reset_env_config
-from src.swarm.models import SwarmRun, public_model_metadata, public_provider_metadata
-from src.swarm.runtime import SwarmRuntime
-from src.swarm.store import SwarmStore
+from src.run_store.models import SwarmRun, public_model_metadata, public_provider_metadata
 
 
 def _base_kwargs() -> dict:
@@ -62,133 +62,6 @@ def test_provider_and_model_default_to_none() -> None:
     assert run.use_responses_api is None
 
 
-def test_runtime_loads_dotenv_before_capturing_provider_model(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-) -> None:
-    env_file = tmp_path / ".env"
-    env_file.write_text(
-        "LANGCHAIN_MODEL_NAME=smoke-model-from-dotenv\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("LANGCHAIN_PROVIDER", "openai")
-    monkeypatch.setenv("LANGCHAIN_REASONING_EFFORT", "max")
-    monkeypatch.setenv("LANGCHAIN_USE_RESPONSES_API", "true")
-    monkeypatch.delenv("LANGCHAIN_MODEL_NAME", raising=False)
-    monkeypatch.setattr(llm_mod, "_ENV_CANDIDATES", [env_file])
-    monkeypatch.setattr(llm_mod, "_dotenv_loaded", False)
-    reset_env_config()
-    monkeypatch.setattr(SwarmRuntime, "_execute_run", lambda *_: None)
-    runtime = SwarmRuntime(store=SwarmStore(tmp_path / "runs"))
-
-    run = runtime.start_run("risk_committee", {"goal": "smoke test"})
-
-    assert run.provider == "openai"
-    assert run.model == "smoke-model-from-dotenv"
-    assert run.reasoning_effort == "max"
-    assert run.use_responses_api is True
-
-
-def test_runtime_resolves_unset_responses_api_to_false(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-) -> None:
-    env_file = tmp_path / ".env"
-    env_file.write_text("LANGCHAIN_MODEL_NAME=smoke-model\n", encoding="utf-8")
-    monkeypatch.setenv("LANGCHAIN_PROVIDER", "openai")
-    monkeypatch.delenv("LANGCHAIN_USE_RESPONSES_API", raising=False)
-    monkeypatch.setattr(llm_mod, "_ENV_CANDIDATES", [env_file])
-    monkeypatch.setattr(llm_mod, "_dotenv_loaded", False)
-    reset_env_config()
-    monkeypatch.setattr(SwarmRuntime, "_execute_run", lambda *_: None)
-    runtime = SwarmRuntime(store=SwarmStore(tmp_path / "runs"))
-
-    run = runtime.start_run("risk_committee", {"goal": "smoke test"})
-
-    assert run.use_responses_api is False
-
-
-@pytest.mark.parametrize(
-    "model",
-    [
-        "api_key=must-not-be-persisted",
-        "/v1",
-        "/private/socket",
-        "gateway/v1",
-        "private/api",
-        "sk_credential_placeholder_51N4abcdefghijklm",
-    ],
-)
-def test_runtime_redacts_non_public_llm_model_metadata_before_persistence(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-    model: str,
-) -> None:
-    env_file = tmp_path / ".env"
-    env_file.write_text(
-        f"LANGCHAIN_MODEL_NAME={model}\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("LANGCHAIN_PROVIDER", "openai")
-    monkeypatch.setattr(llm_mod, "_ENV_CANDIDATES", [env_file])
-    monkeypatch.setattr(llm_mod, "_dotenv_loaded", False)
-    reset_env_config()
-    monkeypatch.setattr(SwarmRuntime, "_execute_run", lambda *_: None)
-    store = SwarmStore(tmp_path / "runs")
-    runtime = SwarmRuntime(store=store)
-
-    run = runtime.start_run("risk_committee", {"goal": "smoke test"})
-
-    assert run.model == "[redacted]"
-    assert store.load_run(run.id).model == "[redacted]"
-
-
-def test_runtime_bounds_llm_metadata_before_persistence(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-) -> None:
-    env_file = tmp_path / ".env"
-    env_file.write_text(
-        f"LANGCHAIN_MODEL_NAME={'x' * 129}\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("LANGCHAIN_PROVIDER", "openai")
-    monkeypatch.setattr(llm_mod, "_ENV_CANDIDATES", [env_file])
-    monkeypatch.setattr(llm_mod, "_dotenv_loaded", False)
-    reset_env_config()
-    monkeypatch.setattr(SwarmRuntime, "_execute_run", lambda *_: None)
-    store = SwarmStore(tmp_path / "runs")
-    runtime = SwarmRuntime(store=store)
-
-    run = runtime.start_run("risk_committee", {"goal": "smoke test"})
-
-    assert run.model == "[redacted]"
-    assert store.load_run(run.id).model == "[redacted]"
-
-
-def test_runtime_redacts_unsupported_reasoning_effort_before_persistence(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-) -> None:
-    env_file = tmp_path / ".env"
-    env_file.write_text(
-        "LANGCHAIN_REASONING_EFFORT=unsupported\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("LANGCHAIN_PROVIDER", "openai")
-    monkeypatch.setattr(llm_mod, "_ENV_CANDIDATES", [env_file])
-    monkeypatch.setattr(llm_mod, "_dotenv_loaded", False)
-    reset_env_config()
-    monkeypatch.setattr(SwarmRuntime, "_execute_run", lambda *_: None)
-    store = SwarmStore(tmp_path / "runs")
-    runtime = SwarmRuntime(store=store)
-
-    run = runtime.start_run("risk_committee", {"goal": "smoke test"})
-
-    assert run.reasoning_effort == "[redacted]"
-    assert store.load_run(run.id).reasoning_effort == "[redacted]"
-
-
 @pytest.mark.parametrize(
     "provider",
     [
@@ -205,6 +78,7 @@ def test_runtime_redacts_unsupported_reasoning_effort_before_persistence(
 )
 def test_provider_metadata_redacts_non_public_values(provider: str) -> None:
     assert public_provider_metadata(provider) == "[redacted]"
+    assert all(public_provider_metadata(name) == name for name in provider_names())
 
 
 @pytest.mark.parametrize(
@@ -260,49 +134,6 @@ def test_model_metadata_preserves_model_identifiers(model: str) -> None:
     assert public_model_metadata(model) == model
 
 
-@pytest.mark.parametrize(
-    ("provider", "adapter", "native_available", "expected"),
-    [
-        ("anthropic", None, False, False),
-        ("openai-codex", None, False, False),
-        ("deepseek", "native", True, False),
-        ("deepseek", "openai-compatible", True, True),
-        ("deepseek", "compat", True, True),
-        ("deepseek", "auto", True, False),
-        ("deepseek", "auto", False, True),
-        ("openai", None, False, True),
-    ],
-)
-def test_runtime_records_effective_responses_transport(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-    provider: str,
-    adapter: str | None,
-    native_available: bool,
-    expected: bool,
-) -> None:
-    monkeypatch.setenv("LANGCHAIN_PROVIDER", provider)
-    monkeypatch.setenv("LANGCHAIN_MODEL_NAME", "reasoning-model")
-    monkeypatch.setenv("LANGCHAIN_USE_RESPONSES_API", "true")
-    if adapter is None:
-        monkeypatch.delenv("VIBE_TRADING_DEEPSEEK_ADAPTER", raising=False)
-    else:
-        monkeypatch.setenv("VIBE_TRADING_DEEPSEEK_ADAPTER", adapter)
-    monkeypatch.setattr(llm_mod, "_dotenv_loaded", True)
-    monkeypatch.setattr(
-        llm_mod,
-        "_native_deepseek_adapter_available",
-        lambda: native_available,
-    )
-    reset_env_config()
-    monkeypatch.setattr(SwarmRuntime, "_execute_run", lambda *_: None)
-    runtime = SwarmRuntime(store=SwarmStore(tmp_path / "runs"))
-
-    run = runtime.start_run("risk_committee", {"goal": "smoke test"})
-
-    assert run.use_responses_api is expected
-
-
 def test_legacy_run_json_without_provider_model_still_parses() -> None:
     """Existing run.json files predate provider/model and must still load.
 
@@ -344,7 +175,7 @@ def test_accepts_other_providers(provider: str, model: str) -> None:
 
 def test_claude_cli_xhigh_effort_is_public_metadata() -> None:
     """``xhigh`` is a real claude-cli level, so run records must show it."""
-    from src.swarm.models import public_reasoning_effort
+    from src.run_store.models import public_reasoning_effort
 
     assert public_reasoning_effort("xhigh") == "xhigh"
     assert public_reasoning_effort("XHIGH") == "xhigh"

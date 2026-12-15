@@ -16,12 +16,11 @@ from __future__ import annotations
 
 import json
 import sys
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from typing import Any
 
 import pytest
 
-from src.tools import shadow_account_tool as sat
 from src.tools.alpha_zoo_tool import run_alpha_zoo
 from src.tools.block_trades_tool import _clamp_days as block_trades_clamp_days
 from src.tools.fred_macro_tool import _clamp_limit as fred_clamp_limit
@@ -254,7 +253,6 @@ def test_session_search_absent_max_results_defaults_to_three(monkeypatch: pytest
 @pytest.fixture(autouse=True)
 def _no_search_env(monkeypatch: pytest.MonkeyPatch):
     """Keep the Aliyun IQS fast path and backend overrides out of these tests."""
-    monkeypatch.delenv("VIBE_TRADING_SEARCH_PARALLEL", raising=False)
     monkeypatch.delenv("ALIYUN_IQS_API_KEY", raising=False)
     monkeypatch.delenv("VIBE_TRADING_SEARCH_BACKENDS", raising=False)
     monkeypatch.delenv("VIBE_TRADING_SEARCH_BING_FALLBACK", raising=False)
@@ -316,62 +314,3 @@ def test_web_search_absent_max_results_defaults_to_five(monkeypatch: pytest.Monk
     assert payload["status"] == "ok"
     assert recorder["calls"] == 1
     assert recorder["max_results"] == 5
-
-
-# ── shadow account ───────────────────────────────────────────────────────────
-
-
-@pytest.mark.parametrize("field", ["min_support", "max_rules"])
-def test_extract_shadow_strategy_rejects_malformed_integers(
-    monkeypatch: pytest.MonkeyPatch, tmp_path, field: str
-) -> None:
-    """A malformed rule-mining option errors before the journal is parsed."""
-    journal = tmp_path / "journal.csv"
-    journal.write_text("x\n", encoding="utf-8")
-
-    def fail_extract(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("the journal must not be parsed for malformed options")
-
-    monkeypatch.setattr(sat, "extract_shadow_profile", fail_extract)
-    monkeypatch.setattr(sat, "safe_user_path", lambda raw: journal)
-
-    payload = json.loads(
-        sat.ExtractShadowStrategyTool().execute(journal_path=str(journal), **{field: float("inf")})
-    )
-
-    assert payload["status"] == "error"
-    assert f"{field} must be an integer" in payload["error"]
-
-
-def test_scan_shadow_signals_rejects_malformed_per_market(monkeypatch: pytest.MonkeyPatch) -> None:
-    """per_market is validated before the profile load, so the branch is reached."""
-
-    def fail_load(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("no profile should be loaded for a malformed per_market")
-
-    monkeypatch.setattr(sat, "load_profile", fail_load)
-
-    payload = json.loads(
-        sat.ScanShadowSignalsTool().execute(shadow_id="shadow-1", per_market=float("inf"))
-    )
-
-    assert payload["status"] == "error"
-    assert "per_market must be an integer" in payload["error"]
-
-
-def test_scan_shadow_signals_absent_per_market_defaults_to_three(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An absent per_market defaults to 3 and reaches the scanner."""
-    seen: dict[str, Any] = {}
-
-    monkeypatch.setattr(sat, "load_profile", lambda shadow_id: SimpleNamespace(shadow_id=shadow_id))
-
-    def fake_scan(profile: Any, target_date: Any = None, per_market: int = 3) -> list[Any]:
-        seen.update({"shadow_id": profile.shadow_id, "target_date": target_date, "per_market": per_market})
-        return []
-
-    monkeypatch.setattr(sat, "scan_today_signals", fake_scan)
-
-    payload = json.loads(sat.ScanShadowSignalsTool().execute(shadow_id="shadow-1"))
-
-    assert payload["status"] == "ok"
-    assert seen == {"shadow_id": "shadow-1", "target_date": None, "per_market": 3}

@@ -31,6 +31,8 @@ Rank IC is computed locally rather than by importing
 
 from __future__ import annotations
 
+from src.quantlib._panels import _numeric
+from src.quantlib._panels import _check_panel
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -72,23 +74,6 @@ class CombinationResult:
 # --- input guards (same shape as src/quantlib/neutralization.py) ---
 
 
-def _check_panel(panel: pd.DataFrame, name: str) -> None:
-    if not isinstance(panel, pd.DataFrame):
-        raise ValueError(f"{name} must be an indexed DataFrame (time x asset)")
-    if panel.empty or not panel.index.is_unique or not panel.columns.is_unique:
-        raise ValueError(f"{name} must be nonempty with unique time/asset labels")
-
-
-def _numeric(panel: pd.DataFrame, name: str) -> pd.DataFrame:
-    _check_panel(panel, name)
-    try:
-        values = panel.to_numpy(dtype=float, na_value=np.nan)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{name} must contain numeric values") from exc
-    values = np.where(np.isfinite(values), values, np.nan)
-    return pd.DataFrame(values, index=panel.index, columns=panel.columns)
-
-
 def _positive_int(value: Any, name: str, minimum: int = 1) -> None:
     if isinstance(value, bool) or not isinstance(value, Integral) or value < minimum:
         raise ValueError(f"{name} must be an integer >= {minimum}")
@@ -101,6 +86,22 @@ def _ordered_union(labels: list[pd.Index]) -> pd.Index:
         for label in index:
             seen.setdefault(label, None)
     return pd.Index(list(seen))
+
+
+def _time_ordered_index(index: pd.Index) -> pd.Index:
+    if isinstance(index, pd.DatetimeIndex) and index.is_monotonic_increasing:
+        return index
+    message = "observation times must be parseable dates for time-dependent weights"
+    try:
+        parsed = pd.to_datetime(index, errors="raise")
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(message) from exc
+    if parsed.hasnans:
+        raise ValueError(message)
+    if parsed.is_monotonic_increasing:
+        return index
+    # Sort the original labels by time, never by their string representation.
+    return index.take(np.argsort(parsed.asi8, kind="stable"))
 
 
 def _bounded(values: np.ndarray) -> np.ndarray:
@@ -299,7 +300,14 @@ def _table_weights(weights: pd.DataFrame, names: list[str], index: pd.Index) -> 
         table = np.divide(
             table, total, out=np.full_like(table, np.nan), where=total > 0
         )
-    return pd.DataFrame(table, index=index, columns=names).ffill()
+    # Hold whole rows forward. A per-column ffill would refill a weight the
+    # caller left missing in a later row with that factor's stale weight.
+    supplied = index.isin(weights.index)
+    source = pd.Series(np.where(supplied, np.arange(len(table)), np.nan)).ffill().to_numpy()
+    held = np.full_like(table, np.nan)
+    has_source = ~np.isnan(source)
+    held[has_source] = table[source[has_source].astype(int)]
+    return pd.DataFrame(held, index=index, columns=names)
 
 
 def _turnover(weights: pd.DataFrame) -> float | None:
@@ -384,7 +392,11 @@ def combine_factors(
         raise ValueError("insufficient must be 'skip' or 'equal'")
 
     names = list(panels)
-    index = _ordered_union([panels[name].index for name in names])
+    output_index = _ordered_union([panels[name].index for name in names])
+    index = output_index
+    time_dependent = method in _WEIGHTED_METHODS or isinstance(weights, pd.DataFrame)
+    if time_dependent:
+        index = _time_ordered_index(index)
     columns = _ordered_union([panels[name].columns for name in names])
     aligned = {
         name: _numeric(panels[name], f"panels[{name!r}]").reindex(index=index, columns=columns) for name in names
@@ -449,10 +461,11 @@ def combine_factors(
 
     diagnostics: dict[str, Any] = {
         "method": method,
+        # ``explicit`` is a frame for both kinds by now; ask the caller's input.
         "weights_source": (
             "caller_table"
-            if isinstance(explicit, pd.DataFrame)
-            else ("caller_mapping" if isinstance(explicit, Mapping) else method)
+            if isinstance(weights, pd.DataFrame)
+            else ("caller_mapping" if isinstance(weights, Mapping) else method)
         ),
         "standardize": bool(standardize),
         "window": window,
@@ -484,8 +497,12 @@ def combine_factors(
         ],
     }
 
+    composite_frame = pd.DataFrame(composite, index=index, columns=columns)
+    if index is not output_index:
+        composite_frame = composite_frame.reindex(output_index)
+        weights_frame = weights_frame.reindex(output_index)
     return CombinationResult(
-        composite=pd.DataFrame(composite, index=index, columns=columns),
+        composite=composite_frame,
         weights=weights_frame,
         diagnostics=diagnostics,
         method=method,

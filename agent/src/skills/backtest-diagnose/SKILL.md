@@ -1,7 +1,8 @@
 ---
 name: backtest-diagnose
-description: Diagnose failed or underperforming backtests, locate the root cause, and fix the issue
+description: "Diagnose a failed or underperforming backtest, find the root cause and fix it. Use when a backtest errors or its results look wrong."
 category: tool
+tools: [backtest, project_write]
 ---
 
 # Backtest Diagnosis
@@ -24,10 +25,10 @@ Use this skill when a user reports that a backtest failed, raised an error, or p
 
 | Error Type | Common Cause | Fix |
 |---------|---------|---------|
-| ImportError | Missing dependency | `bash("pip install xxx")` |
 | KeyError | DataFrame column-name mismatch | Check the actual column names in `data_map` |
 | IndexError | Empty data or insufficient length | Add length checks |
 | TypeError | Incorrect signal type | Ensure the return value is `pd.Series` |
+| ImportError | Package or optional extra not installed | Do not install packages from a run. Rewrite the strategy with installed libraries, or tell the user which package or extra is missing |
 
 ### Logic Bugs (Backtest Succeeds but Results Are Abnormal)
 
@@ -65,11 +66,11 @@ These issues require the user to check the API token, switch data sources, or wa
 
 ## Evidence hookup
 
-This Hard-Gate Checklist is also the evidence ingestion gate for Strategy Discovery: a run failing any gate produces **no evidence rows** — never partial rows — and is skipped with a stable machine-readable token (`hard-gate:exit-nonzero`, `hard-gate:metrics-missing`, `hard-gate:zero-trades`, `hard-gate:equity-empty`, `hard-gate:equity-nan`). Diagnose and fix the failing gate as usual, rerun the backtest, then repopulate the evidence cache with `refresh_strategy_evidence` (agent tool / MCP tool, or `vibe-trading strategy-evidence refresh --manifest <path>`) so the fixed run becomes queryable evidence. See the `strategy-discovery` skill for the manifest format and the full gate list.
+This Hard-Gate Checklist is also the evidence ingestion gate for research-project regime evidence: a run failing any gate produces **no evidence rows** — never partial rows — and is skipped with a stable machine-readable token (`hard-gate:exit-nonzero`, `hard-gate:metrics-missing`, `hard-gate:zero-trades`, `hard-gate:equity-empty`, `hard-gate:equity-nan`). Diagnose and fix the failing gate as usual, rerun the backtest, then repopulate the evidence cache with `project_write` action `refresh_evidence` so the fixed run becomes queryable evidence. See the `research-projects` skill for the manifest format and the full gate list.
 
 ## Fixing Principles
 
-- Use **edit_file** to make precise code fixes instead of rewriting the entire file with `write_file`, unless the structure is fundamentally broken
+- Use **edit_file** to make precise code fixes (old_text must match exactly once: add surrounding context, or pass replace_all=true) instead of rewriting the entire file with `write_file`, unless the structure is fundamentally broken
 - Fix the bug only, do not change strategy logic unless the user explicitly asks
 - Fix one issue at a time, and rerun the backtest immediately after each fix
 - Limit yourself to at most 3 repair iterations

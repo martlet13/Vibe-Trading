@@ -63,43 +63,48 @@ export interface ComposerHandle {
 
 interface Props {
   streaming: boolean;
+  /** While streaming, a sent message queues behind the running turn instead of being refused. */
+  canQueue?: boolean;
   activityVerb?: AgentActivity["verb"];
   hasCompletedTurn: boolean;
   showExport: boolean;
   canExport: boolean;
   goalComposerActive: boolean;
-  swarmPreset: { name: string; title: string } | null;
+  deskMode: boolean;
   panels?: ReactNode;
   onSubmit: (prompt: string, attachments: ComposerAttachment[]) => void;
   onCancel: () => void;
   onExport: () => void;
   onStartGoal: () => void;
   onCancelGoal: () => void;
-  onStartSwarm: () => void;
-  onCancelSwarm: () => void;
+  onStartDesk: () => void;
+  onCancelDesk: () => void;
 }
 
 export const Composer = memo(forwardRef<ComposerHandle, Props>(function Composer({
   streaming,
+  canQueue = false,
   activityVerb,
   hasCompletedTurn,
   showExport,
   canExport,
   goalComposerActive,
-  swarmPreset,
+  deskMode,
   panels,
   onSubmit,
   onCancel,
   onExport,
   onStartGoal,
   onCancelGoal,
-  onStartSwarm,
-  onCancelSwarm,
+  onStartDesk,
+  onCancelDesk,
 }, ref) {
   const { t } = useTranslation();
   const [input, setInput] = useState("");
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const isComposingRef = useRef(false);
+  /* Typing stays open during a turn when the message can queue behind it. */
+  const inputLocked = streaming && !canQueue;
   const lastCompositionEndRef = useRef(0);
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [uploading, setUploading] = useState(false);
@@ -115,10 +120,10 @@ export const Composer = memo(forwardRef<ComposerHandle, Props>(function Composer
   }, []);
 
   const submitPrompt = useCallback((prompt: string) => {
-    if ((!prompt.trim() && attachments.length === 0) || streaming || uploading) return;
+    if ((!prompt.trim() && attachments.length === 0) || inputLocked || uploading) return;
     const submitted = prompt.trim();
     const limit = goalComposerActive ? MAX_GOAL_CHARS : MAX_MESSAGE_CHARS;
-    const requestText = goalComposerActive ? submitted : buildChatPrompt(submitted, attachments, Boolean(swarmPreset));
+    const requestText = goalComposerActive ? submitted : buildChatPrompt(submitted, attachments, deskMode);
     if (promptExceedsLimit(requestText, limit)) {
       toast.error(t('agent.messageTooLong', { limit: limit.toLocaleString() }));
       return;
@@ -129,7 +134,7 @@ export const Composer = memo(forwardRef<ComposerHandle, Props>(function Composer
     if (!goalComposerActive) setAttachments([]);
     onSubmit(submitted, submittedAttachments);
     inputRef.current?.focus();
-  }, [attachments, goalComposerActive, onSubmit, streaming, swarmPreset, t, uploading]);
+  }, [attachments, goalComposerActive, inputLocked, onSubmit, deskMode, t, uploading]);
 
   useImperativeHandle(ref, () => ({
     fill(prompt: string) {
@@ -272,12 +277,12 @@ export const Composer = memo(forwardRef<ComposerHandle, Props>(function Composer
           {t("agent.dropFiles")}
         </div>
       )}
-      {swarmPreset && (
+      {deskMode && (
         <div className="flex items-center gap-1">
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-primary/10 text-primary text-xs font-medium">
             <Users className="h-3 w-3" />
-            {swarmPreset.title}
-            <button type="button" onClick={onCancelSwarm} className="hover:text-destructive transition-colors">
+            {t("desk.title")}
+            <button type="button" onClick={onCancelDesk} aria-label={t("desk.closeMode")} className="hover:text-destructive transition-colors">
               <X className="h-3 w-3" />
             </button>
           </span>
@@ -373,13 +378,13 @@ export const Composer = memo(forwardRef<ComposerHandle, Props>(function Composer
                 role="menuitem"
                 onClick={() => {
                   setShowUploadMenu(false);
-                  onStartSwarm();
+                  onStartDesk();
                   inputRef.current?.focus();
                 }}
                 className="w-full px-3 py-2 text-left text-sm hover:bg-muted transition-colors flex items-center gap-2"
               >
                 <Users className="h-4 w-4" />
-                {t("agent.agentSwarm")}
+                {t("agent.agentDesk")}
               </button>
               <div className="border-t my-1" />
               <button
@@ -451,7 +456,9 @@ export const Composer = memo(forwardRef<ComposerHandle, Props>(function Composer
             }
           }}
           placeholder={
-            streaming
+            streaming && canQueue
+              ? t("agent.queue.placeholder" as never)
+              : streaming
               ? t(`agent.activity.verbs.${activityVerb ?? "working"}` as never)
               : goalComposerActive
               ? t("agent.describeGoal")
@@ -460,12 +467,12 @@ export const Composer = memo(forwardRef<ComposerHandle, Props>(function Composer
               : t("agent.placeholder")
           }
           aria-label={t("agent.messageInputLabel")}
-          aria-readonly={streaming}
+          aria-readonly={inputLocked}
           className={[
             "min-h-[52px] flex-1 resize-none overflow-y-auto bg-transparent px-3 py-3 text-sm outline-none max-h-32",
-            streaming ? "cursor-not-allowed text-muted-foreground/70" : "",
+            inputLocked ? "cursor-not-allowed text-muted-foreground/70" : "",
           ].join(" ")}
-          readOnly={streaming}
+          readOnly={inputLocked}
         />
         {showExport && (
           <button
@@ -476,6 +483,17 @@ export const Composer = memo(forwardRef<ComposerHandle, Props>(function Composer
             title={t("agent.exportChat")}
           >
             <Download className="h-4 w-4" />
+          </button>
+        )}
+        {streaming && canQueue && input.trim() && (
+          <button
+            type="submit"
+            disabled={uploading}
+            className="h-10 px-4 rounded-xl border border-primary/40 text-primary text-sm font-medium disabled:opacity-40 hover:bg-primary/10 transition-colors"
+            title={t("agent.queue.send" as never)}
+            aria-label={t("agent.queue.send" as never)}
+          >
+            <Send className="h-4 w-4" />
           </button>
         )}
         {streaming ? (

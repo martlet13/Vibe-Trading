@@ -19,7 +19,7 @@ from src.channels.manager import ChannelManager
 from src.channels.pairing import PAIRING_COMMAND_META_KEY, handle_pairing_command
 from src.config.paths import get_data_dir
 from src.session.models import Message, Session
-from src.session.service import SessionBusyError
+from src.session.models import SessionBusyError
 
 logger = logging.getLogger(__name__)
 
@@ -195,7 +195,7 @@ class ChannelRuntime:
             attempt_id = result.get("attempt_id") if isinstance(result, dict) else None
             from src.channels.attempt_progress import AttemptProgress
 
-            events = getattr(self.session_service, "event_bus", None)
+            events = getattr(self.session_service, "thread_events", None)
             is_visible = (partial(self.manager.should_send_progress, msg.channel)
                           if self.manager is not None else None)
             progress = (AttemptProgress(self.bus, events, msg, session_id, attempt_id,
@@ -203,9 +203,13 @@ class ChannelRuntime:
                         if events is not None and attempt_id else None)
             try:
                 reply = await self._wait_for_reply(session_id, attempt_id, progress=progress)
-            finally:
+            except BaseException:
                 if progress is not None:
-                    await progress.close()
+                    await progress.close(resuming=True)
+                raise
+            else:
+                if progress is not None:
+                    await progress.close(resuming=False)
             reply_content = reply.content
             try:
                 from src.scheduled_research.proposals import latest_pending_for_session
@@ -217,7 +221,7 @@ class ChannelRuntime:
                 job = proposal.get("job") or {}
                 schedule = job.get("schedule") or {}
                 delivery = job.get("delivery") or {}
-                action = "create" if proposal.get("operation") == "create" else "cancel"
+                action = proposal.get("operation")
                 email_format = ""
                 if delivery.get("channel") == "email":
                     label = {"html": "HTML", "pdf": "PDF"}.get(delivery.get("format"), "plain text")
@@ -317,7 +321,7 @@ class ChannelRuntime:
             if is_commit:
                 result = commit_proposal(proposal["proposal_id"])
                 action = (
-                    "created" if proposal.get("operation") == "create" else "cancelled"
+                    {"create":"created","cancel":"cancelled","pause":"paused","resume":"resumed","check":"queued"}.get(proposal.get("operation"))
                 )
                 content = (
                     f"✅ Scheduled research job {action}: "
@@ -371,7 +375,6 @@ class ChannelRuntime:
 
     async def _wait_for_reply(self, session_id: str, attempt_id: str | None, *, progress: Any = None) -> Message:
         deadline = time.monotonic() + self.config.reply_timeout_s
-        last_assistant: Message | None = None
         while time.monotonic() < deadline:
             if progress is not None:
                 await progress.poll()
@@ -379,14 +382,12 @@ class ChannelRuntime:
             for message in reversed(messages):
                 if message.role != "assistant":
                     continue
+                # A reply linked to an earlier attempt answers an earlier
+                # question; sending it here would answer this one wrongly.
                 if attempt_id and message.linked_attempt_id != attempt_id:
-                    if last_assistant is None:
-                        last_assistant = message
                     continue
                 return message
             await asyncio.sleep(self.config.poll_interval_s)
-        if last_assistant is not None:
-            return last_assistant
         raise TimeoutError("timed out waiting for assistant reply")
 
     def _load_session_map(self) -> dict[str, str]:

@@ -10,11 +10,13 @@ import pandas as pd
 from backtest.engines._market_hooks import _detect_market
 from backtest.loaders.base import (
     NoAvailableSourceError,
+    label_intraday_bars,
     loader_cache_get,
     loader_cache_put,
     validate_date_range,
 )
 from backtest.loaders.registry import register
+from src.data_gateway.reads import availability_probe
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +132,7 @@ class FutuLoader:
         self._host = cfg.futu_host
         self._port = cfg.futu_port
 
+    @availability_probe
     def is_available(self) -> bool:
         """Return True if FutuOpenD is reachable."""
         from src.config.accessor import get_env_config
@@ -241,7 +244,11 @@ class FutuLoader:
 
                 if failed or not pages:
                     continue
-                normalized = _normalize_frame(pd.concat(pages, ignore_index=True))
+                normalized = label_intraday_bars(
+                    _normalize_frame(pd.concat(pages, ignore_index=True)),
+                    source=self.name, code=code, interval=interval,
+                    start_date=start_date, end_date=end_date,
+                )
                 if normalized.empty:
                     continue
                 loader_cache_put(

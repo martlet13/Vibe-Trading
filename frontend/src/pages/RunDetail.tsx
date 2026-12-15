@@ -1,6 +1,7 @@
 import i18n from '@/i18n';
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { compareBarTimes, formatBarTime, useBarTimeMode } from "@/lib/barTime";
 import { useParams, useNavigate, useSearchParams } from "react-router";
 import {
   AlertTriangle,
@@ -46,6 +47,8 @@ import { CandlestickChart } from "@/components/charts/CandlestickChart";
 import { EquityChart } from "@/components/charts/EquityChart";
 import { MonthlyReturnsHeatmap } from "@/components/charts/MonthlyReturnsHeatmap";
 import { TopDrawdownsPanel } from "@/components/charts/TopDrawdownsPanel";
+import { RiskDrawdownPanel } from "@/components/charts/RiskDrawdownPanel";
+import { LinkedProjects } from "@/components/projects/LinkedProjects";
 import { MetricsCard } from "@/components/chat/MetricsCard";
 import { ValidationPanel } from "@/components/charts/ValidationPanel";
 import { Skeleton, SkeletonMetrics, SkeletonChart } from "@/components/common/Skeleton";
@@ -352,17 +355,17 @@ export function RunDetail() {
           {ok ? (
             <>
               <CheckCircle2 className="h-5 w-5 text-success" aria-hidden="true" />
-              <span className="sr-only">{t("swarm.status.completed")}</span>
+              <span className="sr-only">{t("deskRun.status.completed")}</span>
             </>
           ) : cancelled ? (
             <>
               <CircleSlash className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
-              <span className="sr-only">{t("swarm.status.cancelled")}</span>
+              <span className="sr-only">{t("deskRun.status.cancelled")}</span>
             </>
           ) : (
             <>
               <XCircle className="h-5 w-5 text-danger" aria-hidden="true" />
-              <span className="sr-only">{t("swarm.status.failed")}</span>
+              <span className="sr-only">{t("deskRun.status.failed")}</span>
             </>
           )}
           <div className="min-w-0">
@@ -393,6 +396,13 @@ export function RunDetail() {
             </button>
           </div>
         )}
+        {runId && run.metrics && (
+          <button type="button" className="text-sm font-medium text-primary hover:underline"
+            onClick={() => navigate(`/paper-trading?run=${encodeURIComponent(runId)}`)}>
+            {t("paper.fromRun")}
+          </button>
+        )}
+        {runId && <LinkedProjects runId={runId} />}
         {run.metrics && <MetricsCard metrics={run.metrics as Record<string, number>} />}
 
         <div className="flex flex-wrap items-center gap-1">
@@ -620,6 +630,7 @@ function fmtPct(v: number | undefined, digits = 1): string {
 }
 
 function StudioTab({ xray, notes }: { xray?: RiskXRayPayload; notes?: RebalanceNotesPayload }) {
+  const timeMode = useBarTimeMode();
   const concentration = xray?.concentration || {};
   const volatility = xray?.volatility || {};
   const drawdown = xray?.drawdown || {};
@@ -658,6 +669,7 @@ function StudioTab({ xray, notes }: { xray?: RiskXRayPayload; notes?: RebalanceN
               </table>
             </div>
           )}
+          <RiskDrawdownPanel episodes={drawdown.episodes} />
           {(xray.warnings || []).length > 0 && (
             <p className="mt-2 text-xs text-warning">{(xray.warnings || []).join("; ")}</p>
           )}
@@ -672,7 +684,7 @@ function StudioTab({ xray, notes }: { xray?: RiskXRayPayload; notes?: RebalanceN
             <RunCardStat label={i18n.t("runDetail.rebalanceRealizedTurnover")} value={fmtPct(summary.rebalance_realized_turnover ?? 0)} />
             <RunCardStat label={i18n.t("runDetail.turnoverMean")} value={fmtPct(summary.turnover_mean)} />
             <RunCardStat label={i18n.t("runDetail.turnoverMax")} value={fmtPct(summary.turnover_max)} />
-            <RunCardStat label={i18n.t("runDetail.largestRebalance")} value={summary.largest_rebalance_date || "-"} />
+            <RunCardStat label={i18n.t("runDetail.largestRebalance")} value={summary.largest_rebalance_date ? formatBarTime(summary.largest_rebalance_date, timeMode) : "-"} />
           </div>
           {rebalances.length > 0 && (
             <div className="mt-3 overflow-x-auto">
@@ -688,7 +700,7 @@ function StudioTab({ xray, notes }: { xray?: RiskXRayPayload; notes?: RebalanceN
                 <tbody>
                   {rebalances.map((r) => (
                     <tr key={r.date} className="border-b last:border-0 hover:bg-muted/40">
-                      <td className="py-1.5 ps-4 pr-4 font-mono text-xs">{r.date}</td>
+                      <td className="py-1.5 ps-4 pr-4 font-mono text-xs">{formatBarTime(r.date, timeMode)}</td>
                       <td className="py-1.5 pr-4 font-mono tabular-nums">{fmtPct(r.turnover)}</td>
                       <td className="py-1.5 pr-4 text-xs">{(r.entries || []).map((e) => e.code).join(", ") || "-"}</td>
                       <td className="py-1.5 text-xs">{(r.exits || []).map((e) => e.code).join(", ") || "-"}</td>
@@ -970,10 +982,10 @@ function tradeTime(tr: Record<string, string>): string {
   return tr.time || tr.timestamp || "";
 }
 
-// The engine writes ISO-shaped times ("YYYY-MM-DD[ HH:MM:SS]"), which order
-// correctly as strings; Date.parse would return NaN for the spaced form on Safari.
+// Intraday times carry their UTC offset and order by instant (a cross-market
+// run's fills sit on different exchange clocks); session dates keep string order.
 function compareTradeTime(a: Record<string, string>, b: Record<string, string>): number {
-  return tradeTime(a).localeCompare(tradeTime(b));
+  return compareBarTimes(tradeTime(a), tradeTime(b));
 }
 
 function normalizeSide(value?: string): "BUY" | "SELL" | "" {
@@ -1003,6 +1015,7 @@ function TradesTab({ run }: { run: RunData }) {
   const [symbolFilter, setSymbolFilter] = useState("");
   const [visibleCount, setVisibleCount] = useState(TRADES_PAGE_SIZE);
   const [sortDesc, setSortDesc] = useState(true);
+  const timeMode = useBarTimeMode();
   const source = runTrades(run);
   // Stable sorting preserves engine order for fills sharing a timestamp.
   const trades = useMemo(() => [...source].sort(
@@ -1115,7 +1128,7 @@ function TradesTab({ run }: { run: RunData }) {
               const returnPct = parseTradeNumber(tr.return_pct);
               return (
                 <tr key={i} className={cn("border-b last:border-0 hover:bg-muted/40", i % 2 === 1 && "bg-muted/10")}>
-                  <td className="py-2 ps-4 pr-4 font-mono text-xs">{tradeTime(tr)}</td>
+                  <td className="py-2 ps-4 pr-4 font-mono text-xs">{formatBarTime(tradeTime(tr), timeMode)}</td>
                   <td className="py-2 pr-4 font-mono text-xs">{tr.code}</td>
                   <td className="py-2 pr-4">
                     <span className={cn(

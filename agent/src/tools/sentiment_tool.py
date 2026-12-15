@@ -15,9 +15,13 @@ import logging
 import urllib.request
 from typing import Any
 
+from src.data_gateway.reads import public_data_read
 from src.agent.tools import BaseTool
 
 logger = logging.getLogger(__name__)
+
+# ASCII punctuation plus curly quotes and the ellipsis character.
+_EDGE_PUNCTUATION = ".,;:!?\"'()[]{}“”‘’…"
 
 # ── Lexicon (subset, extensible) ─────────────────────────────────────────────
 _POSITIVE: frozenset[str] = frozenset({
@@ -50,8 +54,14 @@ _NEGATIVE: frozenset[str] = frozenset({
 
 
 def _tokenize(text: str) -> list[str]:
-    """Lowercase, split, and strip common punctuation from each token."""
-    stripped = [tok.strip(".,;:!?\"'()[]{}") for tok in text.split()]
+    """Lowercase, split, and strip common punctuation from each token.
+
+    Em and en dashes separate words like spaces do. Typographic quotes and
+    the ellipsis character are stripped like their ASCII forms. ASCII hyphens
+    are left alone, so compounds such as "short-term" stay unscored.
+    """
+    spaced = text.replace("—", " ").replace("–", " ")
+    stripped = [tok.strip(_EDGE_PUNCTUATION) for tok in spaced.split()]
     return [tok.lower() for tok in stripped if tok and tok.isalpha()]
 
 
@@ -81,12 +91,19 @@ def _fetch_fear_greed() -> dict[str, Any] | None:
     except Exception as exc:
         logger.debug("Fear & Greed fetch failed: %s", exc)
         return None
-    data = body.get("data", [])
-    if not data:
+    data = body.get("data") if isinstance(body, dict) else None
+    if not data or not isinstance(data[0], dict):
         return None
     item = data[0]
+    # A missing or unreadable reading is not 0, which would read as extreme fear.
+    try:
+        value = int(str(item["value"]).strip())
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not 0 <= value <= 100:
+        return None
     return {
-        "value": int(item.get("value", 0)),
+        "value": value,
         "classification": item.get("value_classification", "unknown"),
     }
 
@@ -106,6 +123,7 @@ class SentimentTool(BaseTool):
         "returns the crypto Fear & Greed Index (0-100, lower = more fear). "
         'Example: {"mode": "sentiment_score", "text": "Tesla beats earnings estimates"}'
     )
+    catalog_summary = "Score text from -1 (bearish) to 1 (bullish), or fetch the crypto Fear & Greed Index."
     parameters = {
         "type": "object",
         "properties": {
@@ -127,6 +145,7 @@ class SentimentTool(BaseTool):
     repeatable = True
     is_readonly = True
 
+    @public_data_read()
     def execute(self, **kwargs: Any) -> str:
         mode = str(kwargs.get("mode", "")).strip()
 

@@ -150,3 +150,143 @@ def test_fill_on_expiry_bar_settles_same_bar_never_a_bar_late(tmp_path: Path) ->
     assert trades.iloc[0]["side"] == "buy"
     assert trades.iloc[1]["side"] == "expire"  # K=100 vs close 90: OTM
     assert trades.iloc[1]["price"] == pytest.approx(0.0)
+
+
+# --- Fills on the underlying's own calendar (#2532) -------------------------
+#
+# The run walks the union of every underlying's bars. SPY trades 01-01 and
+# 01-03; QQQ alone supplies 01-02. A SPY signal must neither decide nor fill
+# on 01-02, where SPY has no close of its own.
+
+_SPY_GAPPED = pd.DataFrame(
+    {"open": [100.0, 90.0], "high": [100.0, 90.0], "low": [100.0, 90.0],
+     "close": [100.0, 90.0], "volume": [1, 1]},
+    index=pd.to_datetime(["2025-01-01", "2025-01-03"]),
+)
+_QQQ_DAILY = pd.DataFrame(
+    {"open": [50.0] * 3, "high": [50.0] * 3, "low": [50.0] * 3,
+     "close": [50.0] * 3, "volume": [1] * 3},
+    index=pd.to_datetime(["2025-01-01", "2025-01-02", "2025-01-03"]),
+)
+
+
+class _GappedLoader:
+    name = "local"
+
+    def fetch(self, codes, start_date, end_date):  # noqa: ANN001
+        return {"SPY": _SPY_GAPPED.copy(), "QQQ": _QQQ_DAILY.copy()}
+
+
+def _run_gapped(tmp_path: Path, *, date: str, expiry: str = _EXPIRY, same_day: bool = False):
+    run_options_backtest(
+        {
+            "codes": ["SPY", "QQQ"],
+            "start_date": "2025-01-01",
+            "end_date": "2025-01-03",
+            "source": "local",
+            "engine": "options",
+            "initial_cash": 100_000.0,
+            "commission": 0.0,
+            "options_config": {
+                "risk_free_rate": 0.0,
+                "default_iv": 0.3,
+                "contract_multiplier": 100,
+                **({"same_day_fill": True} if same_day else {}),
+            },
+        },
+        _GappedLoader(),
+        _signal(date, expiry=expiry),
+        tmp_path,
+    )
+    artifacts = tmp_path / "artifacts"
+    return pd.read_csv(artifacts / "trades.csv"), pd.read_csv(artifacts / "equity.csv")
+
+
+def test_fill_waits_for_the_underlyings_own_next_bar(tmp_path: Path) -> None:
+    trades, equity = _run_gapped(tmp_path, date="2025-01-01")
+
+    assert trades["side"].tolist() == ["buy"]
+    assert trades.iloc[0]["timestamp"] == "2025-01-03"
+    # 01-03 spot 90, 49 days to expiry, 30% vol: not 01-01's stale 100.
+    expected = bs_price(90.0, _STRIKE, 49 / 365.0, 0.0, 0.3, "call")
+    assert expected == pytest.approx(0.93872365, abs=1e-8)
+    assert trades.iloc[0]["price"] == pytest.approx(expected, abs=1e-4)
+    cash = equity.set_index("timestamp")["cash"]
+    assert cash["2025-01-02"] == pytest.approx(100_000.0)
+    assert cash["2025-01-03"] == pytest.approx(100_000.0 - expected * _QTY * 100, abs=1e-3)
+
+
+def test_same_day_fill_uses_the_underlyings_decision_close(tmp_path: Path) -> None:
+    trades, _ = _run_gapped(tmp_path, date="2025-01-01", same_day=True)
+
+    assert trades["side"].tolist() == ["buy"]
+    assert trades.iloc[0]["timestamp"] == "2025-01-01"
+    assert trades.iloc[0]["price"] == pytest.approx(
+        bs_price(100.0, _STRIKE, 51 / 365.0, 0.0, 0.3, "call"), abs=1e-4
+    )
+
+
+@pytest.mark.parametrize("same_day", [False, True])
+def test_signal_dated_where_its_underlying_has_no_close_is_rejected(
+    tmp_path: Path, same_day: bool
+) -> None:
+    """01-02 is on the run's calendar (QQQ) but SPY has no close there: the
+    instruction is refused visibly on that bar, never filled or dropped."""
+    trades, equity = _run_gapped(tmp_path, date="2025-01-02", same_day=same_day)
+
+    assert trades["side"].tolist() == ["reject"]
+    assert trades.iloc[0]["timestamp"] == "2025-01-02"
+    assert trades.iloc[0]["code"] == "SPY"
+    assert trades.iloc[0]["reason"] == "underlying has no bar on the signal date"
+    assert equity["cash"].tolist() == pytest.approx([100_000.0] * 3)
+
+
+def test_fill_delayed_past_expiry_is_rejected(tmp_path: Path) -> None:
+    """Decided 01-01 for a 01-02 expiry; SPY's next close is 01-03, after it."""
+    trades, equity = _run_gapped(tmp_path, date="2025-01-01", expiry="2025-01-02")
+
+    assert trades["side"].tolist() == ["reject"]
+    assert trades.iloc[0]["timestamp"] == "2025-01-03"
+    assert trades.iloc[0]["reason"] == "option expired before the fill bar"
+    assert equity["cash"].tolist() == pytest.approx([100_000.0] * 3)
+
+
+@pytest.mark.parametrize(("action", "counted"), [("open", 1), ("close", 0)])
+def test_unpriced_signal_counts_as_a_rejected_open_only_when_it_opens(
+    tmp_path: Path, action: str, counted: int
+) -> None:
+    """A close refused for a missing underlying bar is a reject row, but
+    ``options_rejected_opens`` counts refused opens only."""
+
+    class _Engine:
+        def generate(self, data_map):  # noqa: ANN001
+            return [
+                {
+                    "date": "2025-01-02",
+                    "action": action,
+                    "underlying": "SPY",
+                    "legs": [{"type": "call", "strike": _STRIKE, "expiry": _EXPIRY, "qty": _QTY}],
+                }
+            ]
+
+    run_options_backtest(
+        {
+            "codes": ["SPY", "QQQ"],
+            "start_date": "2025-01-01",
+            "end_date": "2025-01-03",
+            "source": "local",
+            "engine": "options",
+            "initial_cash": 100_000.0,
+            "commission": 0.0,
+            "options_config": {"risk_free_rate": 0.0, "default_iv": 0.3, "contract_multiplier": 100},
+        },
+        _GappedLoader(),
+        _Engine(),
+        tmp_path,
+    )
+    artifacts = tmp_path / "artifacts"
+    trades = pd.read_csv(artifacts / "trades.csv")
+    metrics = pd.read_csv(artifacts / "metrics.csv")
+
+    assert trades["side"].tolist() == ["reject"]
+    assert metrics.iloc[0]["options_rejected_opens"] == counted

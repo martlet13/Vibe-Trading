@@ -18,6 +18,15 @@ Responses API for endpoints that support it.
 
 from __future__ import annotations
 
+from src.product.tool_policy import ToolPolicy
+from src.config.accessor import get_env_config
+
+
+from src.providers.adapters import anthropic as anthropic_adapter
+from src.providers.adapters import deepseek as deepseek_adapter
+from src.providers.adapters import openai as openai_adapter
+from src.providers import settings as _provider_configuration
+
 import importlib.util
 import json
 import os
@@ -30,7 +39,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import api_server
-import src.providers.llm as llm_mod
+from src.providers.diagnostics import provider_diagnostics
 from src.providers.llm import build_llm, uses_responses_api
 
 
@@ -42,7 +51,7 @@ def _pin_dotenv_guard(monkeypatch: pytest.MonkeyPatch) -> None:
     developer's own ``~/.vibe-trading/.env`` and leak real provider settings
     into the assertions. ``monkeypatch`` restores the module flag afterwards.
     """
-    monkeypatch.setattr(llm_mod, "_dotenv_loaded", True)
+    monkeypatch.setattr(_provider_configuration, "_dotenv_loaded", True)
 
 
 @pytest.fixture
@@ -104,8 +113,8 @@ def _capture_kwargs(env: dict[str, str]) -> dict[str, Any]:
             captured.update(kwargs)
 
     with patch.dict(os.environ, env, clear=True):
-        with patch.object(llm_mod, "ChatOpenAIWithReasoning", _FakeChatOpenAI):
-            build_llm()
+        with patch.object(openai_adapter, "ChatOpenAIWithReasoning", _FakeChatOpenAI):
+            build_llm(policy=ToolPolicy.from_config(get_env_config()))
     return captured
 
 
@@ -129,9 +138,13 @@ def test_uses_responses_api_matches_provider_route(
     native_available: bool,
     expected: bool,
 ) -> None:
-    monkeypatch.setattr(llm_mod, "_native_deepseek_adapter_available", lambda: native_available)
+    monkeypatch.setattr(deepseek_adapter, "_native_deepseek_adapter_available", lambda: native_available)
 
+    monkeypatch.setenv("LANGCHAIN_MAX_TOKENS", "-1")
+    if adapter is not None:
+        monkeypatch.setenv("VIBE_TRADING_DEEPSEEK_ADAPTER", adapter)
     assert uses_responses_api(provider, True, adapter) is expected
+    assert uses_responses_api(provider, True) is expected
 
 
 class TestDirectOpenAI:
@@ -270,14 +283,14 @@ class TestUnsupportedProviders:
         A new provider flipping ``top_level_reasoning_effort=True`` has to be
         added to this set deliberately, with live evidence (or, for moonshot,
         its published contract — issue #2020, pending live confirmation; see
-        its entry in capabilities.py), rather than picked up by a broad
+        its entry in llm_providers.json), rather than picked up by a broad
         predicate. If this fails, someone widened the allowlist — confirm a
         real request to that endpoint succeeded before updating it.
         """
-        from src.providers.capabilities import _PROVIDERS
+        from src.providers.registry import provider_catalog, get_provider_capabilities
 
-        allowlisted = {name for name, caps in _PROVIDERS.items() if caps.top_level_reasoning_effort}
-        assert allowlisted == {"openai", "deepseek", "moonshot", "kimi"}
+        allowlisted = {row["name"] for row in provider_catalog() if get_provider_capabilities(row["name"]).top_level_reasoning_effort}
+        assert allowlisted == {"openai", "deepseek", "moonshot"}
 
     def test_explicit_openai_provider_keeps_effort_for_deepseek_model(self) -> None:
         kwargs = _capture_kwargs(
@@ -404,7 +417,7 @@ class TestMoonshotKimiK31Scoping:
 
         def diagnostics(model: str) -> dict[str, Any]:
             with patch.dict(os.environ, self._env(LANGCHAIN_MODEL_NAME=model), clear=True):
-                return llm_mod.provider_diagnostics()
+                return provider_diagnostics(policy=ToolPolicy.from_config(get_env_config()))
 
         k31 = diagnostics("kimi-k3.1-pro")
         k2 = diagnostics("kimi-k2-0905-preview")
@@ -445,8 +458,8 @@ class TestAnthropicNativeProvider:
                 captured.update(kwargs)
 
         with patch.dict(os.environ, env, clear=True):
-            with patch.object(llm_mod, "_make_temperature_safe_anthropic", lambda _: _FakeChatAnthropic):
-                build_llm()
+            with patch.object(anthropic_adapter, "_make_temperature_safe_anthropic", lambda _: _FakeChatAnthropic):
+                build_llm(policy=ToolPolicy.from_config(get_env_config()))
         return captured
 
     def _env(self, **overrides: str) -> dict[str, str]:
@@ -468,7 +481,7 @@ class TestAnthropicNativeProvider:
     def test_unset_effort_stays_absent(self) -> None:
         kwargs = self._capture(self._env())
 
-        assert kwargs["reasoning_effort"] is None
+        assert kwargs.get("reasoning_effort") is None
 
     def test_temperature_is_omitted_when_effort_is_sent(self) -> None:
         """Effort enables adaptive thinking, which rejects temperature != 1.
@@ -502,7 +515,7 @@ class TestAnthropicNativeProvider:
             )
         )
 
-        assert kwargs["reasoning_effort"] is None
+        assert kwargs.get("reasoning_effort") is None
         assert kwargs["temperature"] == 0.0
 
     def test_an_unrecognised_model_is_not_sent_it(self) -> None:
@@ -510,7 +523,7 @@ class TestAnthropicNativeProvider:
 
         Guessing wrong breaks the request outright, while a missing entry only
         leaves the effort setting inert — the same asymmetry that keeps
-        `top_level_reasoning_effort` a positive allowlist in capabilities.py.
+        `top_level_reasoning_effort` a positive allowlist in llm_providers.json.
         """
         kwargs = self._capture(
             self._env(
@@ -519,14 +532,13 @@ class TestAnthropicNativeProvider:
             )
         )
 
-        assert kwargs["reasoning_effort"] is None
+        assert kwargs.get("reasoning_effort") is None
 
     def test_an_adapter_without_the_field_is_not_sent_it(self) -> None:
         """pyproject allows langchain-anthropic>=1.3.0, which predates the field.
 
-        ChatAnthropic sets `extra="ignore"`, so an older install would swallow
-        the kwarg silently — while the caller still paid the dropped
-        temperature. Sending neither is the honest outcome.
+        Older adapters can move unknown kwargs into the API payload. Omit
+        the field entirely and preserve the configured temperature.
         """
         captured: dict[str, Any] = {}
 
@@ -541,15 +553,15 @@ class TestAnthropicNativeProvider:
         old_module = SimpleNamespace(ChatAnthropic=_OldChatAnthropic)
 
         with patch.dict(os.environ, self._env(LANGCHAIN_REASONING_EFFORT="high"), clear=True):
-            with patch.object(llm_mod, "import_module", lambda _: old_module):
+            with patch.object(anthropic_adapter, "import_module", lambda _: old_module):
                 with patch.object(
-                    llm_mod,
+                    anthropic_adapter,
                     "_make_temperature_safe_anthropic",
                     lambda _: _OldChatAnthropic,
                 ):
-                    build_llm()
+                    build_llm(policy=ToolPolicy.from_config(get_env_config()))
 
-        assert captured["reasoning_effort"] is None
+        assert "reasoning_effort" not in captured
         assert captured["temperature"] == 0.0
 
     def test_the_installed_adapter_renders_effort_as_output_config(self) -> None:
@@ -605,11 +617,11 @@ class TestRequestPayload:
 
     def _payload(self, effort: str | None, *, model: str = "gpt-5.6-sol") -> dict[str, Any]:
         """Serialize a one-message chat-completions request with the effort kwarg."""
-        if llm_mod.ChatOpenAIWithReasoning is None:
+        if openai_adapter.ChatOpenAIWithReasoning is None:
             pytest.skip("langchain-openai is not installed")
         from langchain_core.messages import HumanMessage
 
-        instance = llm_mod.ChatOpenAIWithReasoning(
+        instance = openai_adapter.ChatOpenAIWithReasoning(
             model=model,
             api_key="sk-test",
             reasoning_effort=effort,
@@ -714,11 +726,11 @@ class TestResponsesAPI:
         assert kwargs["reasoning"] is None
 
     def test_responses_payload_does_not_assume_chat_messages(self) -> None:
-        if llm_mod.ChatOpenAIWithReasoning is None:
+        if openai_adapter.ChatOpenAIWithReasoning is None:
             pytest.skip("langchain-openai is not installed")
         from langchain_core.messages import HumanMessage
 
-        instance = llm_mod.ChatOpenAIWithReasoning(
+        instance = openai_adapter.ChatOpenAIWithReasoning(
             model="arbitrary-reasoning-model",
             api_key="sk-test",
             use_responses_api=True,
@@ -731,7 +743,7 @@ class TestResponsesAPI:
         assert payload["reasoning"] == {"effort": "high"}
 
     def test_responses_transport_sends_reasoning_to_the_responses_path(self) -> None:
-        if llm_mod.ChatOpenAIWithReasoning is None:
+        if openai_adapter.ChatOpenAIWithReasoning is None:
             pytest.skip("langchain-openai is not installed")
         import httpx
 
@@ -761,7 +773,7 @@ class TestResponsesAPI:
             )
 
         with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-            llm = llm_mod.ChatOpenAIWithReasoning(
+            llm = openai_adapter.ChatOpenAIWithReasoning(
                 model="reasoning-model",
                 api_key="sk-test",
                 base_url="https://gateway.invalid/v1",
@@ -776,7 +788,7 @@ class TestResponsesAPI:
         assert seen["body"]["reasoning"] == {"effort": "max"}
 
     def test_chat_transport_sends_reasoning_effort_to_chat_completions(self) -> None:
-        if llm_mod.ChatOpenAIWithReasoning is None:
+        if openai_adapter.ChatOpenAIWithReasoning is None:
             pytest.skip("langchain-openai is not installed")
         import httpx
 
@@ -803,7 +815,7 @@ class TestResponsesAPI:
             )
 
         with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-            llm = llm_mod.ChatOpenAIWithReasoning(
+            llm = openai_adapter.ChatOpenAIWithReasoning(
                 model="reasoning-model",
                 api_key="sk-test",
                 base_url="https://gateway.invalid/v1",

@@ -20,7 +20,9 @@ from typing import Any
 
 from backtest.loaders.eastmoney_client import get_json
 from src.agent.tools import BaseTool
+from src.data_gateway.reads import public_data_read
 from src.tools import tushare_fallbacks
+from src.tools.report_cells import optional_float as _coerce_float
 
 logger = logging.getLogger(__name__)
 
@@ -44,24 +46,6 @@ _REALTIME_FIELDS = "f1,f2,f3,f4,f51,f52,f54,f56"
 # inflow (units: 10k CNY as published by Eastmoney).
 _HISTORY_FIELDS1 = "f1,f3"
 _HISTORY_FIELDS2 = "f51,f52,f54"
-
-
-def _coerce_float(value: Any) -> float | None:
-    """Coerce a raw Eastmoney numeric cell to ``float`` or ``None``.
-
-    Args:
-        value: Raw value from the payload (number, numeric string, or sentinel).
-
-    Returns:
-        The parsed float, or ``None`` when the cell is missing or not numeric
-        (Eastmoney uses ``"-"`` for an absent figure).
-    """
-    if value in (None, "", "-"):
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def _parse_realtime(payload: Any) -> dict[str, float | None]:
@@ -204,9 +188,9 @@ class NorthboundFlowTool(BaseTool):
 
     name = "get_northbound_flow"
     description = (
-        "MARKET-WIDE Northbound (Stock-Connect / 北向) net capital flow for the "
+        "MARKET-WIDE Northbound (Stock-Connect) net capital flow for the "
         "whole mainland China A-share market: the aggregate net inflow from Hong "
-        "Kong, split into Shanghai-Connect (沪股通) and Shenzhen-Connect (深股通) "
+        "Kong, split into Shanghai-Connect and Shenzhen-Connect "
         "channels, as the latest realtime figure plus a recent daily history "
         "(units: 10k CNY from Eastmoney; the tushare fallback reports pre-cutover "
         "net buy and post-cutover turnover in CNY million, with turnover_* "
@@ -214,6 +198,7 @@ class NorthboundFlowTool(BaseTool):
         "given symbol's order-bucket inflow use get_fund_flow). Read-only; China "
         "A-share market only. Example: get_northbound_flow(lookback_days=10)."
     )
+    catalog_summary = "Market-wide Northbound Stock-Connect net inflow into A-shares, latest plus daily history; per stock use get_fund_flow."
     parameters = {
         "type": "object",
         "properties": {
@@ -229,6 +214,7 @@ class NorthboundFlowTool(BaseTool):
         "required": [],
     }
 
+    @public_data_read()
     def execute(self, **kwargs: Any) -> str:
         """Fetch realtime + recent-daily Northbound net flow as a JSON envelope.
 

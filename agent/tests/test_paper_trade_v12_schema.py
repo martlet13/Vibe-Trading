@@ -14,13 +14,13 @@ import json
 import re
 import types
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 
-from src.tools.paper_trade import rules, schema as schema_module, state_hash, wire
-from src.tools.paper_trade.engine import MatchOutcome
-from src.tools.paper_trade.schema import (
+from src.paper.matching import rules, state_hash, wire
+from src.paper.matching.engine import MatchOutcome
+from tests.paper_contracts import validate_payload, load_contract_schema
+from src.paper.matching.schema import (
     CANCELED_REASON_CODE,
     DEFAULT_FILL_MODEL,
     DEFAULT_INTERVAL,
@@ -31,7 +31,6 @@ from src.tools.paper_trade.schema import (
     PATH_MODELS,
     SCHEMA_VERSION,
     SCHEMA_VERSION_V1_2,
-    SCHEMA_VERSIONS,
     SESSION_EVENT_TYPES,
     SESSIONS,
     AccountState,
@@ -45,14 +44,11 @@ from src.tools.paper_trade.schema import (
     RejectedOrder,
     SessionEvent,
     SkippedDay,
-    load_contract_schema,
     parse_request,
-    validate_payload,
 )
-from src.tools.paper_trade.tool import PaperTradeStepTool, run_paper_trade_step
+from src.paper.matching.simulation import simulate
 
-_CONTRACT_DIR = Path(__file__).resolve().parents[1] / "src" / "tools" / "paper_trade"
-_PUBLISHED_CONTRACT_DIR = Path(__file__).resolve().parents[2] / "schema" / "tool_contracts"
+from tests.paper_contracts import _CONTRACT_SCHEMA_DIR as _CONTRACT_DIR
 _V12_KEYS = {"engine_fingerprint", "canceled_orders", "events"}
 _V11_KEYS = {
     "schema_version",
@@ -223,7 +219,7 @@ def test_out_of_vocabulary_or_non_string_values_are_rejected(field: str, value) 
 
 @pytest.mark.parametrize("market", ["hk", "us"])
 def test_5m_outside_cn_a_is_in_band_invalid_request(market: str) -> None:
-    doc = json.loads(run_paper_trade_step(_payload(market=market, interval="5m")))
+    doc = json.loads(simulate(_payload(market=market, interval="5m")))
     assert doc["status"] == "error"
     assert doc["code"] == "INVALID_REQUEST"
     assert "interval 5m is cn_a-only in pt-v1.2" in doc["message"]
@@ -232,7 +228,7 @@ def test_5m_outside_cn_a_is_in_band_invalid_request(market: str) -> None:
 
 @pytest.mark.parametrize("market", ["hk", "us"])
 def test_cn_a_session_outside_cn_a_is_in_band_invalid_request(market: str) -> None:
-    doc = json.loads(run_paper_trade_step(_payload(market=market, session="cn_a")))
+    doc = json.loads(simulate(_payload(market=market, session="cn_a")))
     assert doc["code"] == "INVALID_REQUEST"
     assert "session cn_a requires market cn_a" in doc["message"]
 
@@ -262,7 +258,7 @@ def test_engine_fingerprint_matches_the_frozen_formula() -> None:
             "bar_fingerprint": _HEX_A,
         }
     )
-    assert rules.RULES_VERSION == "pt-rules-v4"
+    assert rules.RULES_VERSION == "pt-rules-v6"
     assert actual != state_hash.engine_fingerprint(
         interval="5m", path_model="bar_close", fill_model="all_or_none",
         bar_fingerprint=_HEX_A, rules_version="pt-rules-v3",
@@ -493,51 +489,10 @@ def test_v11_contract_file_is_not_edited() -> None:
     assert not (_V12_KEYS & set(result["properties"]))
 
 
-def test_packaged_contracts_mirror_the_published_copies() -> None:
-    for name in ("paper_trade_step-v1.1.json", "paper_trade_step-v1.2.json"):
-        packaged = (_CONTRACT_DIR / name).read_bytes()
-        published = (_PUBLISHED_CONTRACT_DIR / name).read_bytes()
-        assert packaged == published, name
-
-
-def test_loader_resolves_contracts_from_inside_the_package() -> None:
-    # The wheel/sdist ships ``tools/paper_trade/*.json`` as package-data; a
-    # loader that reached the repository root would work in CI and break in an
-    # installed copy.
-    package_dir = Path(schema_module.__file__).resolve().parent
-    for version in SCHEMA_VERSIONS:
-        path = schema_module._CONTRACT_SCHEMA_PATHS[version]
-        assert path.parent == package_dir
-        assert path.is_file()
-        schema = schema_module.load_contract_schema("result", version=version)
-        assert schema["properties"]["schema_version"]
-
-
 def test_loader_defaults_to_v11_and_rejects_an_unknown_version() -> None:
     assert load_contract_schema("result")["properties"]["schema_version"]["const"] == "pt-v1.1"
     with pytest.raises(KeyError, match="unknown contract version"):
-        load_contract_schema("result", version="pt-v1.3")
+        load_contract_schema("result", version="pt-v999.0")
 
 
 # ── Tool registration surface ──
-
-
-def test_tool_parameters_expose_the_four_optional_fields() -> None:
-    parameters = PaperTradeStepTool.parameters
-    properties = parameters["properties"]
-    assert properties["interval"]["enum"] == ["1d", "5m"]
-    assert properties["interval"]["default"] == "1d"
-    assert properties["session"]["enum"] == ["auto", "cn_a"]
-    assert properties["session"]["default"] == "auto"
-    assert properties["path_model"]["enum"] == ["bar_median", "bar_close"]
-    assert properties["path_model"]["default"] == "bar_median"
-    assert properties["fill_model"]["enum"] == ["all_or_none"]
-    assert properties["fill_model"]["default"] == "all_or_none"
-    assert parameters["required"] == [
-        "account_id",
-        "market",
-        "account_state",
-        "from_date",
-        "to_date",
-    ]
-    assert "deterministic paper-trading matching engine; never places real orders" in (PaperTradeStepTool.description)

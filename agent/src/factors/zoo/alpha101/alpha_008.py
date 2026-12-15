@@ -17,8 +17,10 @@ import pandas as pd
 
 from src.factors.base import (
     decay_linear,
+    delay,
     delta,
     rank,
+    rolling_sum,
     safe_div,
     scale,
     signed_power,
@@ -46,21 +48,9 @@ __alpha_meta__ = {
     'universe': ['equity_us', 'equity_in', 'equity_kr'],
     'frequency': ['1D'],
     'decay_horizon': 5,
-    'min_warmup_bars': 15,
+    'min_warmup_bars': 16,
     'notes': '',
 }
-
-
-def _rolling_sum(df: pd.DataFrame, n: int) -> pd.DataFrame:
-    """Rolling window sum; warmup -> NaN."""
-    return df.rolling(window=n, min_periods=n).sum()
-
-
-def _delay(df: pd.DataFrame, n: int) -> pd.DataFrame:
-    """Backward shift by n (lookahead-safe; n>=1 required)."""
-    if n < 1:
-        raise ValueError("delay requires n >= 1 (lookahead ban)")
-    return df.shift(n)
 
 
 def compute(panel: dict) -> pd.DataFrame:
@@ -69,9 +59,6 @@ def compute(panel: dict) -> pd.DataFrame:
     open_ = panel["open"]
 
     returns = close.pct_change(fill_method=None)
-    # Helper aliases (local closures keep the file standalone & purity-safe).
-    rolling_sum = _rolling_sum
-    delay = _delay
     s = rolling_sum(open_, 5) * rolling_sum(returns, 5)
     out = -1.0 * rank(s - delay(s, 10))
     return out

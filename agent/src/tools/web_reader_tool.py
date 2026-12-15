@@ -9,7 +9,8 @@ from urllib.parse import urlsplit
 
 import requests
 
-from src.agent.progress import emit_progress
+from src.kernel.progress import emit_progress
+from src.data_gateway.reads import managed_reader, public_data_read
 from src.agent.tools import BaseTool
 from src.tools._arguments import boolean_argument
 from src.security.scanner import with_security_warnings
@@ -59,6 +60,7 @@ def _url_allowed(url: str) -> tuple[bool, str]:
     return True, ""
 
 
+@managed_reader
 def read_url(url: str, no_cache: bool = False) -> str:
     """Fetch web page content via the Jina Reader API.
 
@@ -136,7 +138,11 @@ class WebReaderTool(BaseTool):
     """Web reader tool."""
 
     name = "read_url"
+    background_safe = True
     description = "Fetch web page content: provide a URL and receive the page as Markdown text. Useful for reading docs, articles, API references, etc."
+    catalog_summary = (
+        "Fetch a web page by URL and return it as Markdown text; find URLs first with web_search."
+    )
     parameters = {
         "type": "object",
         "properties": {
@@ -156,11 +162,12 @@ class WebReaderTool(BaseTool):
     }
     repeatable = True
     # Normal repeated reads remain allowed while the prior payload is visible.
-    # If compaction removes an exact successful read, AgentLoop may restore the
+    # If compaction removes an exact successful read, AgentRuntime may restore the
     # run-scoped result instead of hitting Jina/the origin again. ``no_cache``
     # remains the explicit freshness escape hatch and bypasses that replay.
     replay_after_compaction = True
 
+    @public_data_read(cacheable=False)
     def execute(self, **kwargs) -> str:
         """Fetch web page."""
         try:

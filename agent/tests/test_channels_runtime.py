@@ -14,18 +14,12 @@ from src.channels.bus.queue import MessageBus
 from src.channels.manager import ChannelManager
 from src.channels.registry import discover_channel_names, inspect_channels
 from src.config.schema import ChannelsConfig
-from src.channelsui.cli_apps_api import normalize_cli_app_mentions
+from src.channelsui.mentions import normalize_mentions
 from src.channelsui.gateway_services import build_gateway_services
-from src.channelsui.mcp_presets_api import normalize_mcp_preset_mentions
 from src.channelsui.transcription_ws import webui_transcription_event
-from src.session.goal_state import goal_state_ws_blob
+from src.product.goals import goal_state_ws_blob
 from src.session.models import Message, Session
-from src.session.service import SessionBusyError
-from src.session.webui_turns import (
-    clear_websocket_turn_started,
-    mark_websocket_turn_started,
-    websocket_turn_wall_started_at,
-)
+from src.session.models import SessionBusyError
 from src.utils.media_decode import FileSizeExceeded, save_base64_data_url
 
 
@@ -285,22 +279,14 @@ def test_channel_manager_skips_enabled_adapter_when_lazy_sdk_missing(monkeypatch
     assert status["install_hint"] == "pip install 'vibe-trading-ai[discord]'"
 
 
-def test_websocket_turn_wall_accepts_optional_chat_id() -> None:
-    assert websocket_turn_wall_started_at("chat-1") is None
-    mark_websocket_turn_started("chat-1", 123.0)
-    assert websocket_turn_wall_started_at("chat-1") == 123.0
-    clear_websocket_turn_started("chat-1")
-    assert websocket_turn_wall_started_at("chat-1") is None
-
-
 def test_websocket_compatibility_helpers_have_structured_behavior() -> None:
     assert goal_state_ws_blob({"active_goal": {"goal_id": "g1"}}) == {
         "active": True,
         "active_goals": [{"goal_id": "g1"}],
         "completed_goals": [],
     }
-    assert normalize_cli_app_mentions("@codex, terminal") == ["codex", "terminal"]
-    assert normalize_mcp_preset_mentions(["@research", "market"]) == ["research", "market"]
+    assert normalize_mentions("@codex, terminal") == ["codex", "terminal"]
+    assert normalize_mentions(["@research", "market"]) == ["research", "market"]
 
 
 def test_gateway_services_adapt_session_service_for_hydration() -> None:
@@ -382,6 +368,69 @@ def test_channel_runtime_routes_inbound_to_session_and_outbound(tmp_path: Path) 
                 "message_id": "orig-msg-42",
             },
         )
+
+    asyncio.run(scenario())
+
+
+def test_channel_runtime_never_resends_an_earlier_attempts_reply(
+    tmp_path: Path,
+) -> None:
+    """A turn whose attempt writes no reply must not be answered with the previous turn's reply."""
+
+    async def scenario() -> None:
+        from src.channels.runtime import ChannelRuntime
+
+        bus = MessageBus()
+        service = FakeSessionService()
+        answer_first_turn = service.send_message
+
+        async def send_without_reply(
+            session_id: str, content: str, **kwargs: Any
+        ) -> dict[str, str]:
+            # The attempt starts, then fails or is cancelled: SessionService
+            # appends no assistant message linked to it.
+            del kwargs
+            service.sent.append((session_id, content))
+            return {"message_id": "msg-2", "attempt_id": f"attempt-{len(service.sent)}"}
+
+        runtime = ChannelRuntime(
+            bus=bus,
+            session_service=service,
+            manager=None,
+            session_map_path=tmp_path / "channel_sessions.json",
+            reply_timeout_s=0.2,
+            poll_interval_s=0.01,
+        )
+        await runtime.start(start_manager=False)
+        try:
+            await bus.publish_inbound(
+                InboundMessage(
+                    channel="telegram",
+                    sender_id="u1",
+                    chat_id="c1",
+                    content="price of AAPL?",
+                )
+            )
+            first = await asyncio.wait_for(bus.consume_outbound(), timeout=1)
+
+            service.send_message = send_without_reply  # type: ignore[method-assign]
+            await bus.publish_inbound(
+                InboundMessage(
+                    channel="telegram",
+                    sender_id="u1",
+                    chat_id="c1",
+                    content="price of TSLA?",
+                )
+            )
+            second = await asyncio.wait_for(bus.consume_outbound(), timeout=2)
+        finally:
+            service.send_message = answer_first_turn  # type: ignore[method-assign]
+            await runtime.stop()
+
+        assert first.content == "agent reply: price of AAPL?"
+        assert second.content != first.content
+        assert second.metadata.get("error") is True
+        assert "TimeoutError" in second.content
 
     asyncio.run(scenario())
 

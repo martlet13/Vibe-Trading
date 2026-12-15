@@ -19,8 +19,10 @@ from pathlib import Path
 
 import pytest
 
-from src.agent.grounding import GroundingLedger
-from src.agent.grounding.figures import scan_figures
+from evals.grounding import GroundingLedger
+from src.config.accessor import get_env_config
+from src.tools.path_utils import FileRoots
+from evals.grounding.figures import scan_figures
 
 TABLE = (
     "Top gainers:\n\n"
@@ -33,7 +35,7 @@ TABLE = (
 
 
 def _ledger(tmp_path: Path, tool_name: str = "mcp_tvscreener_get_top_movers") -> GroundingLedger:
-    ledger = GroundingLedger(run_dir=tmp_path, user_message="Топ-5 криптовалют за зростанням за день")
+    ledger = GroundingLedger(roots=FileRoots.from_config(get_env_config().api), run_dir=tmp_path, user_message="Топ-5 криптовалют за зростанням за день")
     ledger.ingest_tool_result(
         tool_name=tool_name,
         arguments={"asset_type": "crypto"},
@@ -91,7 +93,7 @@ def test_only_mcp_tools_have_their_text_tables_read(tmp_path):
 
 
 def test_a_table_is_not_evidence_before_it_is_read(tmp_path):
-    ledger = GroundingLedger(run_dir=tmp_path, user_message="Топ-5 криптовалют")
+    ledger = GroundingLedger(roots=FileRoots.from_config(get_env_config().api), run_dir=tmp_path, user_message="Топ-5 криптовалют")
     result = ledger.validate_final_answer(_answer("SOL коштує 184.23 USD.", "184.23"))
     assert not result.valid
 

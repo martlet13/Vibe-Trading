@@ -18,7 +18,9 @@ import pandas as pd
 from src.factors.base import (
     decay_linear,
     delta,
+    make_one,
     rank,
+    rolling_sum,
     safe_div,
     scale,
     signed_power,
@@ -46,19 +48,9 @@ __alpha_meta__ = {
     'universe': ['equity_us', 'equity_in', 'equity_kr'],
     'frequency': ['1D'],
     'decay_horizon': 5,
-    'min_warmup_bars': 10,
+    'min_warmup_bars': 11,
     'notes': "Industry neutralization implemented via per-row sector group demean (panel['sector'] required). When sector tag is absent the registry rejects via SkipAlpha; the compute() also has a degraded global demean fallback. This is a partial approximation of the paper's IndClass.industry/subindustry/sector neutralization. Paper formula uses market 'cap' which is not part of the standard OHLCV panel; substituted by a constant 1.0 DataFrame. Result remains a valid factor but loses the cap-weighting term.",
 }
-
-
-def _rolling_sum(df: pd.DataFrame, n: int) -> pd.DataFrame:
-    """Rolling window sum; warmup -> NaN."""
-    return df.rolling(window=n, min_periods=n).sum()
-
-
-def _make_one(ref: pd.DataFrame) -> pd.DataFrame:
-    """A DataFrame of 1.0 with the same shape/index/columns as ``ref``."""
-    return pd.DataFrame(1.0, index=ref.index, columns=ref.columns)
 
 
 def compute(panel: dict) -> pd.DataFrame:
@@ -67,9 +59,6 @@ def compute(panel: dict) -> pd.DataFrame:
 
 
     returns = close.pct_change(fill_method=None)
-    # Helper aliases (local closures keep the file standalone & purity-safe).
-    rolling_sum = _rolling_sum
-    make_one = _make_one
     # 'cap' (market cap) is not part of the standard panel; degrade to 1.0
     cap = make_one(close)
     num = rolling_sum(returns, 10)

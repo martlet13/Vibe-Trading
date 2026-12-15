@@ -12,7 +12,7 @@ export const DOCS_STRUCTURE = [
         id: "getting-started/vibe-trading-overview",
         title: "Vibe-Trading overview",
         description: "What Vibe-Trading is, what it can do, and the boundary it keeps.",
-        lead: "Vibe-Trading is an open-source finance research agent. You ask in plain language; it fetches market data, runs backtests and analysis tools, and answers with figures it can trace back to that data.",
+        lead: "Vibe-Trading is an open-source finance research agent. You ask in plain language; it fetches market data, runs backtests and analysis tools, and answers from those results, keeping the tool trail and run files behind each answer.",
         sections: [
           {
             id: "what-it-is",
@@ -30,16 +30,16 @@ export const DOCS_STRUCTURE = [
           },
           {
             id: "capabilities",
-            title: "What is in 0.1.19",
+            title: "What is in 0.1.20",
             body: `
               <ul>
-                <li><strong>28 market-data sources</strong> behind one call, with a fallback chain per market. Most markets need no API key.</li>
-                <li><strong>12 backtest engines</strong>: China A-shares, global equities, India, Korea, Vietnam, Brazil, Argentina, crypto, China futures, global futures, forex and a composite engine for cross-market portfolios, plus an options portfolio engine.</li>
-                <li><strong>89 finance skills</strong> in 9 categories, and <strong>30 swarm presets</strong> for committee-style research.</li>
+                <li><strong>25 market-data sources</strong> behind one call, with a fallback chain per market. Most markets need no API key.</li>
+                <li><strong>13 backtest engines</strong>: China A-shares, global equities, India, Korea, Vietnam, Taiwan, Brazil, Argentina, crypto, China futures, global futures, forex and a composite engine for cross-market portfolios, plus an options portfolio engine.</li>
+                <li><strong>87 finance skills</strong> in 9 categories, and <strong>31 swarm presets</strong> for committee-style research.</li>
                 <li><strong>Alpha Zoo</strong>: 478 alphas you can benchmark on your own universe with one command.</li>
-                <li><strong>81 MCP tools</strong> for other agents.</li>
-                <li><strong>19 broker connectors</strong>, read-only by default, plus a read-only multi-broker portfolio page.</li>
-                <li><strong>Checked numbers</strong>: figures in an answer are checked against the tool data of the session before you see them.</li>
+                <li><strong>86 MCP tools</strong> for other agents.</li>
+                <li><strong>20 broker connectors</strong>, read-only by default, plus a read-only multi-broker portfolio page.</li>
+                <li><strong>Instrument checks</strong>: a tool call that names a symbol runs only on an instrument the run has resolved. Answers are no longer rewritten or cut by a figure check.</li>
                 <li>A web UI in eleven languages.</li>
               </ul>
             `
@@ -52,7 +52,7 @@ export const DOCS_STRUCTURE = [
                 <li><a data-doc-link="getting-started/quick-start">Quick start</a> — install and run a first task.</li>
                 <li><a data-doc-link="getting-started/configuration">Configuration</a> — pick a model provider and set the key.</li>
                 <li><a data-doc-link="core-concepts/research-workflow">Research workflow</a> — what happens between your question and the answer.</li>
-                <li><a data-doc-link="getting-started/troubleshooting">Troubleshooting</a> — when a run fails or a figure is cut.</li>
+                <li><a data-doc-link="getting-started/troubleshooting">Troubleshooting</a> — when a run fails or stops early.</li>
               </ol>
             `
           },
@@ -88,7 +88,7 @@ vibe-trading</code></pre>
             body: `
               <p>Ask a question in the interactive session, or run one prompt and exit:</p>
               <pre><code>vibe-trading run -p "Backtest a BTC-USDT 20/50 moving-average strategy for 2024 and summarize return and drawdown"</code></pre>
-              <p>The agent fetches the bars, writes the strategy, runs the backtest and answers with the metrics. The run's code, trades and metrics stay on disk; <code>vibe-trading --list</code> shows past runs.</p>
+              <p>The agent fetches the bars, writes the strategy, runs the backtest and answers with the metrics. The run's code, trades and metrics stay on disk; <code>vibe-trading list</code> shows past runs.</p>
             `
           },
           {
@@ -154,7 +154,7 @@ vibe-trading --version</code></pre>
               <table>
                 <thead><tr><th>Variable</th><th>Meaning</th></tr></thead>
                 <tbody>
-                  <tr><td><code>LANGCHAIN_PROVIDER</code></td><td>Provider name: <code>openrouter</code>, <code>deepseek</code>, <code>openai</code>, <code>anthropic</code>, <code>gemini</code>, <code>ollama</code>, … (25 built in)</td></tr>
+                  <tr><td><code>LANGCHAIN_PROVIDER</code></td><td>Provider name: <code>openrouter</code>, <code>deepseek</code>, <code>openai</code>, <code>anthropic</code>, <code>gemini</code>, <code>ollama</code>, … (24 built in)</td></tr>
                   <tr><td><code>LANGCHAIN_MODEL_NAME</code></td><td>Model id, for example <code>deepseek-v4-pro</code></td></tr>
                   <tr><td><code>&lt;PROVIDER&gt;_API_KEY</code></td><td>The key, for example <code>DEEPSEEK_API_KEY</code></td></tr>
                   <tr><td><code>&lt;PROVIDER&gt;_BASE_URL</code></td><td>The API endpoint</td></tr>
@@ -269,7 +269,7 @@ pip install -U vibe-trading-ai</code></pre>
             id: "omitted",
             title: "(omitted※) in an answer",
             body: `
-              <p>A figure that could not be matched to the data fetched in this session was cut from the answer, and the ※ footnote says how many were. Ask the agent to fetch the data or run the backtest first, then ask again. <a data-doc-link="core-concepts/checked-numbers">Checked numbers</a> explains the rules.</p>
+              <p>0.1.20 no longer omits figures: an answer is released as the model wrote it, with no figure check, no correction rounds and no ※ footnote. The marker appears only in answers produced by 0.1.19 and earlier, which cut a figure they could not match to the session's tool data. To check a figure now, compare it with the run's artifacts or its tool trail (<code>vibe-trading --trace RUN_ID</code>). <a data-doc-link="core-concepts/checked-numbers">Instrument checks</a> describes what is still checked.</p>
             `
           },
           {
@@ -326,7 +326,7 @@ pip install -U vibe-trading-ai</code></pre>
         id: "core-concepts/research-workflow",
         title: "Research workflow",
         description: "How a run moves from your question to an answer with evidence.",
-        lead: "Each request takes the same path: plan, fetch evidence, run tools, check the result, and deliver it together with the files it came from.",
+        lead: "Each request takes the same path: plan, fetch evidence, run tools on the instruments it resolved, validate the result, and deliver it together with the files it came from.",
         sections: [
           {
             id: "pipeline",
@@ -335,9 +335,9 @@ pip install -U vibe-trading-ai</code></pre>
               <ol>
                 <li><strong>Plan</strong> — pick the skills, tools, data sources and, when useful, a swarm preset.</li>
                 <li><strong>Ground</strong> — fetch market bars, filings, documents, web pages, broker journals or local files at run time.</li>
+                <li><strong>Check</strong> — before a tool runs, every symbol in its arguments must match an instrument the run has resolved (<a data-doc-link="core-concepts/checked-numbers">Instrument checks</a>).</li>
                 <li><strong>Execute</strong> — write strategy code, run backtests, factor analysis, options checks or reports.</li>
                 <li><strong>Validate</strong> — add metrics, benchmark comparison, Monte Carlo, bootstrap and walk-forward checks, and run-card warnings.</li>
-                <li><strong>Check</strong> — compare every figure in the draft answer with the session's tool data (<a data-doc-link="core-concepts/checked-numbers">Checked numbers</a>).</li>
                 <li><strong>Deliver</strong> — return the answer with the run's artifacts.</li>
               </ol>
             `
@@ -368,8 +368,8 @@ pip install -U vibe-trading-ai</code></pre>
                 <li><code>artifacts/validation.json</code>, <code>risk_xray.json</code> — validation and risk breakdown.</li>
                 <li><code>logs/</code> — engine output, kept even when a run times out.</li>
               </ul>
-              <pre><code>vibe-trading --list
-vibe-trading --show RUN_ID
+              <pre><code>vibe-trading list
+vibe-trading show RUN_ID
 vibe-trading --code RUN_ID
 vibe-trading --pine RUN_ID     # TradingView Pine Script
 vibe-trading --trace RUN_ID    # replay the agent's steps</code></pre>
@@ -383,6 +383,7 @@ vibe-trading --trace RUN_ID    # replay the agent's steps</code></pre>
                 <li><strong>Persistent memory</strong> in <code>~/.vibe-trading/memory/</code> carries preferences and findings across sessions (<code>/memory</code>, <code>vibe-trading memory</code>).</li>
                 <li><strong>Search</strong> across all past sessions with <code>/search</code>; resume one with <code>/history</code>.</li>
                 <li><strong>Goals</strong> (<code>/goal</code>) keep a longer research question, its evidence and its status across runs.</li>
+                <li><strong>Research projects</strong> keep ideas (hypotheses, strategies, factors), dated notes and the runs behind them across sessions, in <code>~/.vibe-trading/projects/</code>. In the web chat and the interactive CLI, the first research save attaches the session to its project; you can attach or detach it yourself, which pins it (<code>vibe-trading project attach</code>, <code>--project</code>). A saved record is earlier work, not evidence for a new answer, and a stored strategy is recommended only on adequate, fresh regime evidence.</li>
                 <li>Restart-safe: a run interrupted by a restart is recorded as interrupted, with the text streamed so far.</li>
               </ul>
             `
@@ -391,68 +392,49 @@ vibe-trading --trace RUN_ID    # replay the agent's steps</code></pre>
       },
       {
         id: "core-concepts/checked-numbers",
-        title: "Checked numbers",
-        description: "How the figures in an answer are checked against the data the agent fetched.",
-        lead: "Before an answer reaches you, each figure in it is checked against the tool results of the session. A figure that cannot be traced goes back for correction, and is cut if it still fails.",
+        title: "Instrument checks",
+        description: "What a run checks in 0.1.20, and what happened to the figure check on answers.",
+        lead: "Since 0.1.20 the check runs on tool calls, not on answers: a call that names a symbol must match an instrument the run has resolved. Figures in an answer are no longer checked, rewritten or cut before you see them.",
         sections: [
           {
             id: "how",
-            title: "How it works",
+            title: "Tool calls",
             body: `
-              <p>For every figure, the model declares where it came from:</p>
+              <p>A run keeps a ledger of the instruments it has resolved: symbols you typed in full (<code>600519.SH</code>, <code>AAPL.US</code>) and symbols <code>search_symbol</code> returned for a name or a bare code. Before a tool that takes a symbol runs, each symbol in its arguments is compared with that ledger:</p>
               <ul>
-                <li><strong>observed</strong> — a value a tool returned;</li>
-                <li><strong>derived</strong> — computed from observed values, with the formula written out;</li>
-                <li><strong>proposed</strong> — a target or an assumption, not a measurement;</li>
-                <li><strong>cited</strong> — taken from a source named on the same line;</li>
-                <li><strong>count</strong> — how many of something.</li>
+                <li>It matches a resolved instrument: the call runs.</li>
+                <li>Nothing is resolved yet, or two resolutions disagree: the call is refused with <code>identity_required</code> or <code>identity_conflict</code>, and the agent resolves the instrument first.</li>
+                <li>It names another symbol or venue than the one resolved, for example a rewritten suffix: the call is refused with <code>identity_mismatch</code>.</li>
               </ul>
-              <p>The check verifies each figure by its role: an observed value must match a tool result, a derived value must follow from its operands, a cited value must name its source. The declarations are removed before the answer is shown.</p>
+              <p>A refused call comes back to the agent as an ordinary tool error that says how to fix it; nothing is sent to the data source. The ledger is saved as <code>artifacts/identity_evidence.json</code> in the run directory.</p>
             `
           },
           {
             id: "scope",
-            title: "Which numbers are checked",
+            title: "What answers no longer get",
             body: `
-              <p>Decimals, percentages, currency amounts and numbers in table cells are measurements and are checked. Dates, years, codes, ordinals and plain integers in a sentence are not, except integer prices of instruments quoted at 1,000 or more. A rounded figure must be the tool value correctly rounded to the digits it shows, and within 0.5% of it: 30.2052% may be written 30.21% or 30.2% but not 30.20%, and 0.82467 may be written 0.825 but not 0.82.</p>
-            `
-          },
-          {
-            id: "backtests",
-            title: "Backtest reports",
-            body: `
-              <p>Since 0.1.16, what a backtest wrote about itself counts as evidence for the report about it: every value in the run card, the metrics, the risk X-ray, the Monte Carlo validation and the rebalance summary. A per-bar table counts only for the rows the agent actually read. A file the model wrote itself never counts, and a value from one backtest does not support a figure attributed to another.</p>
-            `
-          },
-          {
-            id: "what-you-see",
-            title: "What you see",
-            body: `
+              <p>Up to 0.1.19, every figure in a final answer was checked against the session's tool data. 0.1.20 removed that step from the runtime:</p>
               <ul>
-                <li>While it runs: <em>Checking the figures in this answer (round N)…</em></li>
-                <li>A figure that fails is sent back with a specific correction, at most twice.</li>
-                <li>A figure that still fails is replaced by <code>(omitted※)</code>, and a footnote says how many were cut. The rest of the answer is released.</li>
-                <li>The whole answer is replaced by a short refusal only when a price question had no fetched price, when the answer described a different instrument than the one fetched, or when cutting the failing figures still does not pass.</li>
+                <li>no <code>figures</code> declaration block for the model to write;</li>
+                <li>no correction rounds and no <em>Checking the figures in this answer</em> status;</li>
+                <li>no <code>(omitted※)</code> marker and no ※ footnote;</li>
+                <li>no short refusal in place of a whole answer.</li>
               </ul>
+              <p>An answer is what the model wrote from the tool results. Check its figures as you would an analyst's: against the run's metrics, trades and tool trail (<code>vibe-trading --trace RUN_ID</code>).</p>
             `
           },
           {
-            id: "tips",
-            title: "Getting your figures through",
+            id: "diagnostics",
+            title: "Offline diagnostics",
             body: `
-              <ul>
-                <li>Ask the agent to fetch the data before it quotes numbers.</li>
-                <li>When comparing backtests, let it name the run each figure comes from.</li>
-                <li>When you supply a number yourself, say where it comes from ("per the 2025 annual report").</li>
-                <li>Assumptions such as a discount rate are shown as proposals, not as measurements.</li>
-              </ul>
+              <p>The figure checks live on in <code>agent/evals/grounding</code> as offline diagnostics. They read a finished run's saved files and record findings; they cannot rewrite, retry or withhold an answer, and the research runtime never imports them. They are for evaluating runs, including replays of older runs that still carry <code>figures</code> blocks, alongside the run verifier in <code>agent/evals/harness</code>.</p>
             `
           },
           {
             id: "limits",
             title: "Limits",
             body: `
-              <p>The check shows that a figure matches the data of the session. It does not show that the data is right or that the analysis is sound. Plain integers in prose, units written as words, and a correct value quoted under the wrong name are not caught.</p>
+              <p>The instrument check shows that a tool call used an instrument the run resolved. It does not check the figures an answer quotes, whether the data is right, or whether the analysis is sound.</p>
             `
           }
         ]
@@ -475,6 +457,9 @@ vibe-trading --trace RUN_ID    # replay the agent's steps</code></pre>
                   <tr><td>India (NSE / BSE)</td><td>Delivery segment on daily bars, circuit bands, statutory cost stack</td></tr>
                   <tr><td>Korea (KOSPI / KOSDAQ)</td><td>KRX tick grid, ±30% band, long-only</td></tr>
                   <tr><td>Vietnam (HOSE)</td><td>Whole-VND tick grid and price band</td></tr>
+                  <tr><td>Taiwan (TWSE / TPEx)</td><td>±10% limit on the tick grid, 1,000-share board lots, brokerage fee and transaction tax, long-only</td></tr>
+                  <tr><td>Brazil (B3)</td><td>Day trades and shorting allowed, no hard price limit, B3 fees, R$0.01 tick</td></tr>
+                  <tr><td>Argentina (BYMA)</td><td>Shares and CEDEARs in ARS, long-only, settlement counted in trading sessions, CEDEAR ratio changes; needs declared instrument metadata</td></tr>
                   <tr><td>Crypto</td><td>Perpetuals: maker/taker fees, funding every 8 hours, liquidation</td></tr>
                   <tr><td>China futures</td><td>CFFEX, SHFE, DCE, ZCE, INE, GFEX: T+0, margin, price limits</td></tr>
                   <tr><td>Global futures</td><td>CME, ICE, Eurex: margin, contract multipliers</td></tr>
@@ -483,7 +468,7 @@ vibe-trading --trace RUN_ID    # replay the agent's steps</code></pre>
                   <tr><td>Options portfolio</td><td>Black-Scholes with an IV smile, European and American, multi-leg</td></tr>
                 </tbody>
               </table>
-              <p>Argentine symbols (<code>.BA</code>) have market data but no backtest engine yet; a backtest on them is refused rather than run under another market's rules.</p>
+              <p>Japanese (<code>.T</code>) and European (<code>.DE</code>, <code>.PA</code>, <code>.AS</code>, <code>.MI</code>, <code>.SW</code>, <code>.WA</code>) listings have market data but no backtest engine yet; a backtest on them is refused rather than run under another market's rules.</p>
             `
           },
           {
@@ -526,28 +511,28 @@ vibe-trading --trace RUN_ID    # replay the agent's steps</code></pre>
             id: "presets",
             title: "Presets",
             body: `
-              <p>30 presets ship with 0.1.19:</p>
-              <p><code>investment_committee</code>, <code>quant_strategy_desk</code>, <code>risk_committee</code>, <code>crypto_trading_desk</code>, <code>crypto_research_lab</code>, <code>macro_rates_fx_desk</code>, <code>macro_strategy_forum</code>, <code>global_allocation_committee</code>, <code>global_equities_desk</code>, <code>equity_research_team</code>, <code>fundamental_research_team</code>, <code>earnings_research_desk</code>, <code>value_investing_committee</code>, <code>factor_research_committee</code>, <code>ml_quant_lab</code>, <code>statistical_arbitrage_desk</code>, <code>pairs_research_lab</code>, <code>derivatives_strategy_desk</code>, <code>convertible_bond_team</code>, <code>credit_research_team</code>, <code>commodity_research_team</code>, <code>etf_allocation_desk</code>, <code>fund_selection_panel</code>, <code>portfolio_review_board</code>, <code>sector_rotation_team</code>, <code>event_driven_task_force</code>, <code>geopolitical_war_room</code>, <code>sentiment_intelligence_team</code>, <code>social_alpha_team</code>, <code>technical_analysis_panel</code>.</p>
+              <p>31 presets ship with 0.1.20:</p>
+              <p><code>investment_committee</code>, <code>quant_strategy_desk</code>, <code>risk_committee</code>, <code>crypto_trading_desk</code>, <code>crypto_research_lab</code>, <code>macro_rates_fx_desk</code>, <code>macro_strategy_forum</code>, <code>global_allocation_committee</code>, <code>global_equities_desk</code>, <code>equity_research_team</code>, <code>fundamental_research_team</code>, <code>earnings_research_desk</code>, <code>value_investing_committee</code>, <code>factor_research_committee</code>, <code>ml_quant_lab</code>, <code>statistical_arbitrage_desk</code>, <code>pairs_research_lab</code>, <code>derivatives_strategy_desk</code>, <code>convertible_bond_team</code>, <code>credit_research_team</code>, <code>commodity_research_team</code>, <code>etf_allocation_desk</code>, <code>fund_selection_panel</code>, <code>portfolio_review_board</code>, <code>sector_rotation_team</code>, <code>event_driven_task_force</code>, <code>geopolitical_war_room</code>, <code>sentiment_intelligence_team</code>, <code>social_alpha_team</code>, <code>technical_analysis_panel</code>, <code>research</code>.</p>
             `
           },
           {
             id: "run",
             title: "Running a preset",
             body: `
-              <pre><code>vibe-trading --swarm-presets
-vibe-trading --swarm-inspect investment_committee
-vibe-trading --swarm-run investment_committee '{"topic":"BTC outlook"}'</code></pre>
-              <p>Variables are passed as one JSON object. In the interactive terminal use <code>/swarm</code>; the web UI shows each worker's progress live.</p>
+              <pre><code>vibe-trading desk presets
+vibe-trading desk inspect investment_committee
+vibe-trading desk run investment_committee '{"target":"TSLA","market":"US"}'</code></pre>
+              <p>Variables are passed as one JSON object. In the interactive terminal use <code>/desk</code>; the web UI shows each worker's progress live.</p>
             `
           },
           {
             id: "manage",
             title: "Managing runs",
             body: `
-              <pre><code>vibe-trading --swarm-list
-vibe-trading --swarm-show RUN_ID
-vibe-trading --swarm-cancel RUN_ID
-vibe-trading --swarm-retry RUN_ID --swarm-resume   # keep finished tasks</code></pre>
+              <pre><code>vibe-trading desk runs
+vibe-trading desk show RUN_ID
+vibe-trading desk cancel RUN_ID
+vibe-trading desk retry RUN_ID --resume   # keep finished tasks</code></pre>
             `
           },
           {
@@ -569,7 +554,7 @@ vibe-trading --swarm-retry RUN_ID --swarm-resume   # keep finished tasks</code><
         id: "tools/data-sources",
         title: "Data sources",
         description: "Which source serves which market, symbol formats, and how to pick a source.",
-        lead: "One get_market_data call reaches 28 sources. With source auto, each symbol is routed by its market and walks that market's fallback chain, with the sources least likely to block you first.",
+        lead: "One get_market_data call reaches 25 sources. With source auto, each symbol is routed by its market and walks that market's fallback chain, with the sources least likely to block you first.",
         sections: [
           {
             id: "providers",
@@ -578,12 +563,13 @@ vibe-trading --swarm-retry RUN_ID --swarm-resume   # keep finished tasks</code><
               <table>
                 <thead><tr><th>Market</th><th>Chain, in order</th></tr></thead>
                 <tbody>
-                  <tr><td>China A-shares</td><td>tencent, eastmoney, baostock, akshare, tushare, local</td></tr>
-                  <tr><td>US equities</td><td>yahoo, stooq, sina, eastmoney, yfinance, tiingo, fmp, finnhub, alphavantage, longbridge, akshare, local</td></tr>
+                  <tr><td>China A-shares</td><td>tencent, eastmoney, baostock, yahoo, akshare, tushare, local</td></tr>
+                  <tr><td>US equities</td><td>yahoo, sina, eastmoney, yfinance, tiingo, fmp, finnhub, alphavantage, longbridge, akshare, local</td></tr>
                   <tr><td>Hong Kong</td><td>tencent, eastmoney, yahoo, futu, akshare, yfinance, tushare, longbridge, local</td></tr>
                   <tr><td>India</td><td>yahoo, yfinance, india_broker, local</td></tr>
                   <tr><td>Korea</td><td>pykrx, yahoo, yfinance, local</td></tr>
-                  <tr><td>Canada, UK, Vietnam, Argentina, indices</td><td>yahoo, yfinance, local</td></tr>
+                  <tr><td>Brazil</td><td>yahoo, yfinance, b3_cotahist, local</td></tr>
+                  <tr><td>Canada, UK, Europe, Japan, Taiwan, Vietnam, Argentina, indices</td><td>yahoo, yfinance, local</td></tr>
                   <tr><td>Crypto</td><td>okx, binance, ccxt, yfinance, local</td></tr>
                   <tr><td>China futures</td><td>akshare, local</td></tr>
                   <tr><td>Forex and metals</td><td>mt5, akshare, yfinance, local</td></tr>
@@ -591,10 +577,10 @@ vibe-trading --swarm-retry RUN_ID --swarm-resume   # keep finished tasks</code><
                   <tr><td>Macro</td><td>akshare, tushare, local</td></tr>
                 </tbody>
               </table>
-              <p>These sources are used only when you name them: <code>gildata</code> (requires market quotes enabled), <code>tickerall</code> (hosted MT5 feed), and <code>nobitex</code> / <code>wallex</code> (Iranian Toman pairs). Set <code>MARKET_DATA_ORDER_&lt;MARKET&gt;</code>, for example <code>MARKET_DATA_ORDER_US_EQUITY</code>, to reorder a chain.</p>
+              <p>These sources are used only when you name them: <code>gildata</code> (requires market quotes enabled) and <code>nobitex</code> / <code>wallex</code> (Iranian Toman pairs). Set <code>MARKET_DATA_ORDER_&lt;MARKET&gt;</code>, for example <code>MARKET_DATA_ORDER_US_EQUITY</code>, to reorder a chain.</p>
               <p>The base install includes Tencent's standard-library HTTP loader and AKShare. BaoStock is an optional token-free TCP source for daily A-share bars: install it with <code>pip install --upgrade "vibe-trading-ai[ashare]"</code>, or use <code>uv tool install --force --python 3.12 "vibe-trading-ai[ashare]"</code> for a uv tool installation that previously used only the base package. Missing optional SDKs are skipped during automatic fallback.</p>
               <p>For uv tool users, <code>--force</code> rebuilds the existing tool environment. Keep previously used extras when adding <code>ashare</code>, for example <code>"vibe-trading-ai[ashare,deepseek]"</code>, and repeat any existing <code>--with</code> arguments to retain those additional dependencies.</p>
-              <p>The legacy <code>mootdx</code> loader is also explicit-only: it has been retired from automatic fallback and is not included in the base install or the <code>ashare</code> extra. Installing its SDK does not guarantee compatibility with the TDX server protocol. Prefer <code>source: "auto"</code> or an available alternative such as <code>tencent</code> or <code>baostock</code> when an Eastmoney-backed request is throttled. Startup preflight covers selected services, not every optional loader, and an installed SDK does not prove remote-service availability.</p>
+              <p>Prefer <code>source: "auto"</code> or an available alternative such as <code>tencent</code> or <code>baostock</code> when an Eastmoney-backed request is throttled. Startup preflight covers selected services, not every optional loader, and an installed SDK does not prove remote-service availability.</p>
             `
           },
           {
@@ -609,7 +595,8 @@ vibe-trading --swarm-retry RUN_ID --swarm-resume   # keep finished tasks</code><
                   <tr><td>US</td><td><code>AAPL.US</code>, <code>SPY.US</code> — the suffix is required</td></tr>
                   <tr><td>Crypto</td><td><code>BTC-USDT</code> (uppercase, hyphen)</td></tr>
                   <tr><td>Korea / India / UK / Canada</td><td><code>005930.KS</code>, <code>RELIANCE.NS</code>, <code>VOD.L</code>, <code>SHOP.TO</code></td></tr>
-                  <tr><td>Vietnam / Argentina</td><td><code>VNM.VN</code>, <code>GGAL.BA</code></td></tr>
+                  <tr><td>Vietnam / Argentina / Brazil</td><td><code>VNM.VN</code>, <code>GGAL.BA</code>, <code>PETR4.SA</code></td></tr>
+                  <tr><td>Taiwan / Japan / Europe</td><td><code>2330.TW</code>, <code>6488.TWO</code>, <code>7203.T</code>, <code>SAP.DE</code></td></tr>
                   <tr><td>China futures</td><td><code>RB0</code> (main continuous), <code>IF2412</code></td></tr>
                   <tr><td>Forex and metals</td><td><code>EURUSD</code>, <code>XAUUSD</code></td></tr>
                   <tr><td>Your own files</td><td><code>local:</code> prefix — CSV, Parquet or DuckDB</td></tr>
@@ -674,18 +661,18 @@ vibe-trading run -p "Analyze my trading behavior, extract my shadow strategy, an
             id: "library",
             title: "Library",
             body: `
-              <p>89 skills in 9 categories:</p>
+              <p>86 skills in 9 categories:</p>
               <table>
                 <thead><tr><th>Category</th><th>Skills</th></tr></thead>
                 <tbody>
-                  <tr><td>Analysis</td><td>23</td></tr>
-                  <tr><td>Strategy</td><td>19</td></tr>
-                  <tr><td>Data sources</td><td>10</td></tr>
-                  <tr><td>Tools</td><td>10</td></tr>
+                  <tr><td>Analysis</td><td>22</td></tr>
+                  <tr><td>Strategy</td><td>20</td></tr>
+                  <tr><td>Tools</td><td>11</td></tr>
+                  <tr><td>Data sources</td><td>7</td></tr>
                   <tr><td>Asset classes</td><td>9</td></tr>
                   <tr><td>Flow</td><td>8</td></tr>
-                  <tr><td>Crypto</td><td>7</td></tr>
-                  <tr><td>Research</td><td>3</td></tr>
+                  <tr><td>Crypto</td><td>6</td></tr>
+                  <tr><td>Research</td><td>2</td></tr>
                   <tr><td>Risk analysis</td><td>1</td></tr>
                 </tbody>
               </table>
@@ -739,7 +726,7 @@ vibe-trading run -p "Analyze my trading behavior, extract my shadow strategy, an
                   <tr><td><code>qlib158</code> — Microsoft Qlib Alpha158</td><td>154</td></tr>
                   <tr><td><code>alpha101</code> — Kakushadze 101 Formulaic Alphas</td><td>101</td></tr>
                   <tr><td><code>academic</code> — factors from the literature</td><td>12</td></tr>
-                  <tr><td><code>fundamental</code> — point-in-time SEC fundamentals</td><td>4</td></tr>
+                  <tr><td><code>fundamental</code> — point-in-time SEC fundamentals</td><td>20</td></tr>
                 </tbody>
               </table>
             `
@@ -753,7 +740,7 @@ vibe-trading alpha show gtja191_001
 vibe-trading alpha bench --zoo gtja191 --universe csi300 --period 2018-2025 --top 20
 vibe-trading alpha compare
 vibe-trading alpha export-manifest</code></pre>
-              <p>Universes: <code>csi300</code>, <code>sp500</code>, <code>btc-usdt</code>. <code>--strict</code> adds same-universe random controls and, with <code>--oos-split</code>, an out-of-sample confirmation. The web UI has the same bench and compare under Alpha Zoo, and this site's <a href="/alpha-library/">Alpha Library</a> browses the formulas.</p>
+              <p>Universes: <code>csi300</code>, <code>sp500</code>, <code>nifty100</code>. <code>--strict</code> adds same-universe random controls and, with <code>--oos-split</code>, an out-of-sample confirmation. The web UI has the same bench and compare under Alpha Zoo, and this site's <a href="/alpha-library/">Alpha Library</a> browses the formulas.</p>
             `
           },
           {
@@ -775,14 +762,14 @@ vibe-trading alpha export-manifest</code></pre>
             id: "connectors",
             title: "Connectors",
             body: `
-              <p>19 connectors with 56 profiles. A profile is paper or live, and read-only or order-enabled.</p>
+              <p>20 connectors with 57 profiles. A profile is paper or live, and read-only or order-enabled.</p>
               <table>
                 <thead><tr><th>What orders can do</th><th>Brokers</th></tr></thead>
                 <tbody>
                   <tr><td>Live orders inside a mandate, plus paper</td><td>Alpaca, Binance, eToro, Futu, MetaTrader 5, OKX, Tiger</td></tr>
                   <tr><td>Live orders inside a mandate</td><td>Robinhood (Agentic Trading, via the broker's MCP)</td></tr>
                   <tr><td>Paper orders only</td><td>Dhan, KIS, Longbridge, Shoonya, Upbit, Zerodha</td></tr>
-                  <tr><td>Read-only</td><td>IBKR, Scalable Capital, Toss Securities, Trading 212</td></tr>
+                  <tr><td>Read-only</td><td>IBKR, mStock, OpenAlgo, Scalable Capital, Toss Securities, Trading 212</td></tr>
                 </tbody>
               </table>
               <p>A broker that exposes no way to tell a paper account from a live one at run time is capped at paper and read-only.</p>
@@ -860,9 +847,8 @@ vibe-trading connector check</code></pre>
                   <tr><td><code>connector</code></td><td>Broker connector profiles and connections</td></tr>
                   <tr><td><code>portfolio</code></td><td>Read-only multi-broker portfolio</td></tr>
                   <tr><td><code>alpha</code></td><td>Alpha Zoo: <code>list</code>, <code>show</code>, <code>bench</code>, <code>compare</code>, <code>export-manifest</code></td></tr>
-                  <tr><td><code>hypothesis</code></td><td>Hypothesis registry: <code>list</code>, <code>show</code>, <code>invalidate</code></td></tr>
                   <tr><td><code>playbook</code></td><td>Scheduled research templates</td></tr>
-                  <tr><td><code>strategy-evidence</code></td><td>Refresh strategy evidence from backtest runs</td></tr>
+                  <tr><td><code>project</code></td><td>Research projects: <code>list</code>, <code>show</code>, <code>search</code>, <code>create</code>, <code>archive</code>, <code>note</code>, <code>link</code>, <code>refresh</code>, <code>adapt</code>, <code>scan</code>, <code>enable</code>, <code>disable</code>, <code>attach</code>, <code>detach</code></td></tr>
                 </tbody>
               </table>
             `
@@ -876,8 +862,9 @@ vibe-trading -f prompt.txt          # read the prompt from a file
 vibe-trading --json -p "prompt"     # machine-readable output
 vibe-trading --continue RUN_ID "follow-up"
 vibe-trading --upload report.pdf
-vibe-trading --list                 # runs; also --show, --code, --pine, --trace RUN_ID
+vibe-trading list                 # runs; also show, --code, --pine, --trace RUN_ID
 vibe-trading --sessions             # sessions; --session-chat SESSION_ID continues one
+vibe-trading --project PROJECT_ID -p "prompt"   # work in a research project (pinned); also with --continue / --session-chat
 vibe-trading --skills
 vibe-trading --max-iter 40 -p "prompt"</code></pre>
             `
@@ -893,7 +880,7 @@ vibe-trading --max-iter 40 -p "prompt"</code></pre>
                   <tr><td><code>/model</code></td><td>Switch provider and model</td></tr>
                   <tr><td><code>/memory</code>, <code>/history</code>, <code>/search</code></td><td>Memory, past sessions, full-text search</td></tr>
                   <tr><td><code>/goal</code></td><td>Start or inspect a research goal</td></tr>
-                  <tr><td><code>/swarm</code>, <code>/skill</code></td><td>Swarm presets, skills</td></tr>
+                  <tr><td><code>/desk</code>, <code>/skill</code></td><td>Desk presets, skills</td></tr>
                   <tr><td><code>/show</code>, <code>/pine</code>, <code>/export</code></td><td>Show a run, export Pine Script, export the session</td></tr>
                   <tr><td><code>/journal</code>, <code>/shadow</code></td><td>Trade journal, Shadow Account</td></tr>
                   <tr><td><code>/comps</code>, <code>/dcf</code>, <code>/attrib</code>, <code>/memo</code>, <code>/earnings</code>, <code>/screen</code></td><td>Institutional research</td></tr>
@@ -911,7 +898,7 @@ vibe-trading --max-iter 40 -p "prompt"</code></pre>
         id: "reference/mcp-server",
         title: "MCP server",
         description: "Give Claude Desktop, Cursor, OpenClaw and other MCP clients Vibe-Trading's tools.",
-        lead: "vibe-trading-mcp runs as a stdio subprocess of your MCP client and exposes 81 tools. Research tools work without a model key; run_swarm needs one.",
+        lead: "vibe-trading-mcp runs as a stdio subprocess of your MCP client and exposes 77 tools. Research tools work without a model key; run_desk needs one.",
         sections: [
           {
             id: "config",
@@ -936,9 +923,9 @@ vibe-trading --max-iter 40 -p "prompt"</code></pre>
                 <li><strong>Research</strong>: skills, research goals, web search, URL and document reading, file read and write.</li>
                 <li><strong>Market data</strong>: <code>get_market_data</code> and 22 fundamentals and flow tools.</li>
                 <li><strong>Analysis</strong>: backtest, factor analysis, Alpha Zoo, options, patterns, technical indicators, sentiment, order-book depth, quantlib functions, cash-flow performance.</li>
-                <li><strong>Strategies</strong>: list, query and refresh strategy evidence.</li>
+                <li><strong>Research projects</strong>: <code>project</code> searches ideas with their regime evidence and reads versioned notes; <code>project_write</code> only adapts a strategy or rebuilds its regime evidence.</li>
                 <li><strong>Brokers</strong>: <code>trading_connections</code>, <code>trading_check</code>, account, positions, orders, quotes and history — read-only.</li>
-                <li><strong>Swarms and runs</strong>: presets, <code>run_swarm</code>, status, results, retry.</li>
+                <li><strong>Desk runs</strong>: presets, <code>run_desk</code>, status, results, retry.</li>
                 <li><strong>Shadow Account</strong>: journal analysis, rule extraction, shadow backtest, report.</li>
               </ul>
               <p>Shell tools stay off on every MCP transport unless you pass <code>--enable-shell-tools</code> or set <code>VIBE_TRADING_ENABLE_SHELL_TOOLS=1</code>.</p>
@@ -962,7 +949,8 @@ vibe-trading --max-iter 40 -p "prompt"</code></pre>
                 <li><strong>Portfolio</strong> — read-only holdings across your broker connections.</li>
                 <li><strong>Alpha Zoo</strong> — browse, bench and compare alphas.</li>
                 <li><strong>Options</strong> lab and <strong>Correlation</strong> regimes.</li>
-                <li><strong>Scheduled</strong> — recurring research jobs.</li>
+                <li><strong>Projects</strong> — research projects with their ideas, regime evidence, versioned notes and linked runs.</li>
+                <li><strong>Scheduled</strong> — recurring research jobs, optionally working in a research project.</li>
                 <li><strong>Settings</strong> — model, data sources, IM channels and the API key.</li>
               </ul>
             `
@@ -979,6 +967,7 @@ vibe-trading --max-iter 40 -p "prompt"</code></pre>
             title: "IM channels",
             body: `
               <p>WebSocket, Telegram, Slack, Discord, Matrix, WhatsApp, Signal, QQ/NapCat, WeChat/WeCom, Feishu/Lark, DingTalk, Microsoft Teams, email and Mochat run the same sessions. Configure and start them from Settings → IM Channels, or with <code>vibe-trading channels status | start | stop</code>. A sender who is not on a channel's <code>allow_from</code> list gets a pairing code in a direct message and is ignored until you approve it with <code>vibe-trading channels pairing approve</code>.</p>
+              <p>An IM session attaches to a research project only when asked to. In a group chat everyone shares one session, so an attached project applies to the whole chat.</p>
             `
           },
           {
@@ -1003,9 +992,11 @@ vibe-trading playbook create premarket-brief</code></pre>
                   <tr><td><code>POST /sessions/{id}/cancel</code></td><td>Stop the run in flight</td></tr>
                   <tr><td><code>GET /runs</code>, <code>GET /runs/{run_id}</code></td><td>Runs</td></tr>
                   <tr><td><code>POST /upload</code></td><td>Upload a document, data file or image</td></tr>
-                  <tr><td><code>POST /swarm/runs</code></td><td>Start a swarm run</td></tr>
+                  <tr><td><code>POST /api/desk/runs</code></td><td>Start a Desk run</td></tr>
                   <tr><td><code>POST /alpha/bench</code></td><td>Start an Alpha Zoo bench</td></tr>
                   <tr><td><code>/scheduled-runs</code></td><td>Scheduled jobs and templates</td></tr>
+                  <tr><td><code>/api/projects</code></td><td>Research projects, ideas, notes, links, evidence refresh and decay scans</td></tr>
+                  <tr><td><code>PUT /sessions/{id}/project</code></td><td>Attach (pinned) or detach a session's research project</td></tr>
                   <tr><td><code>POST /live/halt</code>, <code>POST /live/resume</code></td><td>Kill switch</td></tr>
                 </tbody>
               </table>

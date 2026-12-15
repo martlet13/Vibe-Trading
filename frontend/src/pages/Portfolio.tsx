@@ -437,6 +437,7 @@ export function Portfolio() {
             <section>
               <div className="mb-3 flex items-end justify-between gap-3">
                 <div><h2 className="font-semibold">{t("portfolio.accounts.title")}</h2><p className="mt-1 text-xs text-muted-foreground">{t("portfolio.accounts.hint")}</p></div>
+                {sourceFilter !== "all" && <a className="text-xs text-primary" href={`/paper-trading?personal&snapshot=${encodeURIComponent(snapshot.snapshot_id)}&source=${encodeURIComponent(sourceFilter)}`}>{t("paper.track")}</a>}
                 {sourceFilter !== "all" ? <button className="text-xs text-primary" onClick={() => setSourceFilter("all")}>{t("portfolio.accounts.clearFilter")}</button> : null}
               </div>
               <div className="grid gap-3 lg:grid-cols-3">
@@ -496,12 +497,10 @@ function Metric({ label, value, note, warningNote, icon, tone }: { label: string
 /**
  * Coerce a refresh payload into the shape the progress panel renders.
  *
- * Older backends reported per-source progress under `brokers`, and a source
- * entry can arrive as null; both are normalized here so a malformed payload
- * cannot take the page down mid-refresh.
+ * A malformed source must not take the progress panel down mid-refresh.
  */
 function normalizeRefreshState(state: PortfolioRefreshState | null | undefined): PortfolioRefreshState {
-  const candidate = state?.sources ?? state?.brokers;
+  const candidate = state?.sources;
   const sources = candidate && typeof candidate === "object" && !Array.isArray(candidate)
     ? Object.fromEntries(Object.entries(candidate).map(([sourceId, item]) => [
         sourceId,
@@ -512,7 +511,6 @@ function normalizeRefreshState(state: PortfolioRefreshState | null | undefined):
     running: Boolean(state?.running),
     current: typeof state?.current === "string" ? state.current : null,
     sources,
-    brokers: sources,
   };
 }
 

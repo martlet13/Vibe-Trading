@@ -313,12 +313,11 @@ def hose_can_execute(
             )
         return True
 
-    open_price = float(bar.get("open", bar.get("close", 0.0)) or 0.0)
-    if open_price <= 0:
+    fill_price = rules.prospective_fill_price(bar, direction or -1)
+    if fill_price is None:
         return True  # order sizing rejects non-positive prices downstream
 
     upper, lower = hose_price_limits(base_price, float(rules.price_limit))
-    fill_price = rules.apply_slippage(open_price, direction if direction else -1)
     if direction == 1 and fill_price >= upper - _PRICE_EPS:
         return False  # giá trần: no ask to buy from
     if direction == 0 and fill_price <= lower + _PRICE_EPS:
@@ -418,17 +417,6 @@ class VietnamEquityEngine(BaseEngine):
         # This engine owns both the run state and the rule parameters. A
         # composite run splits them; see :func:`hose_can_execute`.
         return hose_can_execute(self, self, symbol, direction, bar)
-
-    def _is_settled(self, symbol: str) -> bool:
-        """Return whether *symbol*'s open position has cleared settlement.
-
-        Args:
-            symbol: Symbol whose position is being closed.
-
-        Returns:
-            True when the position may be sold on this bar.
-        """
-        return hose_settlement_ok(self, self, symbol)
 
     def _base_price(self, symbol: str, bar: pd.Series) -> Optional[float]:
         """Resolve this run's reference price (giá tham chiếu) for *symbol*.

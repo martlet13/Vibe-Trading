@@ -6,6 +6,10 @@ width, CVM ``;`` CSVs, BCB JSON, Tesouro CSV). No network.
 
 from __future__ import annotations
 
+from src.tools.path_utils import FileRoots
+from src.config.accessor import get_env_config
+
+
 import io
 import json
 import zipfile
@@ -299,7 +303,7 @@ def test_br_tool_rejects_bad_dates_and_preserves_result_limit():
 
 
 def test_br_quotes_keep_per_symbol_brl_evidence(store, tmp_path):
-    from src.agent.grounding import GroundingLedger
+    from evals.grounding import GroundingLedger
     from src.tools.br_market_data_tool import BrMarketDataTool
     with connect(store, write=True) as conn:
         cotahist.ingest_zip(conn, _zip('quotes.txt', '\n'.join([
@@ -309,7 +313,7 @@ def test_br_quotes_keep_per_symbol_brl_evidence(store, tmp_path):
     args = {'action': 'quotes', 'tickers': ['TEST3', 'MOCK4'],
             'start_date': '2025-01-03', 'end_date': '2025-01-03'}
     payload = BrMarketDataTool().execute(**args)
-    ledger = GroundingLedger(run_dir=tmp_path, user_message='Compare TEST3.SA and MOCK4.SA prices')
+    ledger = GroundingLedger(roots=FileRoots.from_config(get_env_config().api), run_dir=tmp_path, user_message='Compare TEST3.SA and MOCK4.SA prices')
     ledger.ingest_tool_result(tool_name='get_br_market_data', arguments=args,
                              result=payload, call_id='b3', success=True)
     closes = [r for r in ledger._evidence if r.field == 'close']
@@ -321,14 +325,14 @@ def test_br_quotes_keep_per_symbol_brl_evidence(store, tmp_path):
     assert not ledger.validate_final_answer('Source: b3_cotahist. TEST3.SA closed at BRL 20.00.').valid
     malformed = json.loads(payload)
     malformed['data']['currency'] = 'USD'
-    refused = GroundingLedger(run_dir=tmp_path/'refused', user_message='TEST3.SA price')
+    refused = GroundingLedger(roots=FileRoots.from_config(get_env_config().api), run_dir=tmp_path/'refused', user_message='TEST3.SA price')
     refused.ingest_tool_result(tool_name='get_br_market_data', arguments=args,
                               result=json.dumps(malformed), call_id='bad', success=True)
     assert not refused._evidence
 
 
 def test_brl_alias_is_unambiguous():
-    from src.agent.grounding import GroundingLedger
+    from evals.grounding import GroundingLedger
     assert GroundingLedger._currency_is_surfaced("BRL", "R$ 10.00")
     assert GroundingLedger._currency_is_surfaced("BRL", "10 reais")
     assert not GroundingLedger._currency_is_surfaced("BRL", "These are real observed prices")
@@ -346,7 +350,7 @@ BR_JOB_ID = "system:br-data-sync"
 
 
 def _set_env(monkeypatch, **vars):
-    """setenv + config-cache reset (T8's test_memory_consolidation_job pattern)."""
+    """setenv + config-cache reset."""
     for key, value in vars.items():
         monkeypatch.setenv(key, value)
     from src.config.accessor import reset_env_config
@@ -414,7 +418,6 @@ def test_sync_flag_defaults_false_and_gates_seeding(monkeypatch, tmp_path):
     from src.scheduling.system_jobs import ensure_system_jobs
 
     monkeypatch.delenv("VIBE_BR_SYNC_ENABLED", raising=False)
-    monkeypatch.delenv("VT_MEMORY_CONSOLIDATION", raising=False)
     from src.config.accessor import reset_env_config
 
     reset_env_config()
@@ -426,7 +429,8 @@ def test_sync_flag_defaults_false_and_gates_seeding(monkeypatch, tmp_path):
     assert BR_JOB_ID in report.skipped_disabled
     assert BR_JOB_ID not in report.seeded
     assert store.get(BR_JOB_ID) is None
-    assert not store.path.exists()
+    # Only the always-on thesis review is seeded; the BR row never is.
+    assert store.list_jobs() == []
 
 
 def test_flag_on_seeds_br_sync_row_with_spec_fields(monkeypatch, tmp_path):
@@ -436,7 +440,6 @@ def test_flag_on_seeds_br_sync_row_with_spec_fields(monkeypatch, tmp_path):
     from src.scheduling.system_jobs import ensure_system_jobs
     from src.scheduling.triggers import next_due
 
-    monkeypatch.delenv("VT_MEMORY_CONSOLIDATION", raising=False)
     _set_env(monkeypatch, VIBE_BR_SYNC_ENABLED="1")
     assert sync_job_enabled() is True
 
@@ -459,7 +462,7 @@ def test_flag_on_seeds_br_sync_row_with_spec_fields(monkeypatch, tmp_path):
 
     store = _br_store(tmp_path)
     report = ensure_system_jobs(store, now_fn=lambda: 1000)
-    assert report.seeded == (BR_JOB_ID,)
+    assert set(report.seeded) == {BR_JOB_ID}
     job = store.get(BR_JOB_ID)
     assert job is not None
     assert job.source_type == "system"
@@ -482,11 +485,10 @@ def _run_due_internal_job(tmp_path, monkeypatch, fake_run_sync):
     from src.scheduling.registry import resolve_internal
     from src.scheduling.system_jobs import ensure_system_jobs
 
-    monkeypatch.delenv("VT_MEMORY_CONSOLIDATION", raising=False)
     _set_env(monkeypatch, VIBE_BR_SYNC_ENABLED="1")
     store = _br_store(tmp_path)
     report = ensure_system_jobs(store, now_fn=lambda: 1000)
-    assert report.seeded == (BR_JOB_ID,)
+    assert set(report.seeded) == {BR_JOB_ID}
     jobs = store.load()
     jobs[BR_JOB_ID].next_run_at = 1200  # make it due for the tick below
     store.save(jobs)

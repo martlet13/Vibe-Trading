@@ -15,10 +15,8 @@ Pins the scheduler-unification ownership invariant end to end:
   still 2xx, nothing executes;
 * the session-terminal event → ``request_sweep`` wiring survives, and sweeps
   still coalesce instead of double-running;
-* two executors sharing one store path are DOCUMENTED-UNSUPPORTED: the
-  honest failure mode (second instance's stale recovery resurrects the
-  first's in-flight job → double dispatch) is pinned here so the invariant
-  in the ``store.py`` module docstring can never become vacuous.
+* a second executor sharing the database cannot redispatch an in-flight
+  prompt during recovery. Production still has one lifespan owner.
 
 Harness note: the app-assembly pattern (isolated store singleton via
 ``monkeypatch``, loopback ``TestClient``, ``_API_KEY`` cleared) mirrors
@@ -48,8 +46,7 @@ from src.scheduled_research.store import ScheduledResearchJobStore
 from src.scheduling import system_jobs
 
 _SCHEDULER_ENV = "VIBE_TRADING_ENABLE_SCHEDULER"
-_MEMORY_JOB_ENV = "VT_MEMORY_CONSOLIDATION"
-_MEMORY_JOB_ID = "system:memory-consolidation"
+_BR_JOB_ID = "system:br-data-sync"
 
 
 @pytest.fixture
@@ -65,13 +62,12 @@ def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ScheduledResearchJ
 def env_flags(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
     """Drive the real config path: set env vars, reset the cached config.
 
-    Starts from a known flag-off baseline (master scheduler, both system-job
+    Starts from a known flag-off baseline (master scheduler, the BR sync system-job
     spec flags, channel auto-start) so a developer's shell environment can
     never leak into an assertion, and restores the config cache afterwards.
     """
     for name in (
         _SCHEDULER_ENV,
-        _MEMORY_JOB_ENV,
         "VIBE_BR_SYNC_ENABLED",
         "VIBE_TRADING_CHANNELS_AUTO_START",
     ):
@@ -182,20 +178,12 @@ def test_stop_is_bounded_while_a_tick_is_stuck_in_dispatch(tmp_path: Path) -> No
 
 
 # ---------------------------------------------------------------------------
-# (b) two executors on one store: DOCUMENTED-UNSUPPORTED, honest failure mode
+# (b) recovery must never dispatch a running prompt twice
 # ---------------------------------------------------------------------------
 
 
-def test_second_executor_on_the_same_store_double_dispatches(tmp_path: Path) -> None:
-    """The failure the single-writer invariant exists to prevent.
-
-    DECISION (T12, option b): two executor instances sharing one store path
-    are documented-unsupported (``store.py`` module docstring) rather than
-    silently serialized. This test pins the honest failure mode: the second
-    instance's one-shot ``recover_stale_running`` cannot distinguish the
-    first's LIVE in-flight RUNNING job from a crashed-process leftover, so it
-    resets the row to PENDING and dispatches it a second time.
-    """
+def test_second_executor_cannot_redispatch_an_inflight_prompt(tmp_path: Path) -> None:
+    """Recovery pauses an interrupted prompt even when tick is invoked directly."""
     store = ScheduledResearchJobStore(tmp_path / "jobs.json")
     store.upsert(_job())
     dispatches: list[str] = []
@@ -223,16 +211,9 @@ def test_second_executor_on_the_same_store_double_dispatches(tmp_path: Path) -> 
         assert store.get("j1").status is JobStatus.RUNNING
 
         tick_second = asyncio.create_task(second.tick(now_ms=1000))
-        for _ in range(10):
-            await asyncio.sleep(0)
-            if len(dispatches) == 2:
-                break
-
-        assert dispatches == ["j1", "j1"], (
-            "documented-unsupported failure mode changed: a second executor "
-            "on one store no longer double-dispatches — update the invariant "
-            "docs in store.py if this is now a supported shape"
-        )
+        await asyncio.wait_for(tick_second, timeout=2)
+        assert dispatches == ["j1"]
+        assert store.get("j1").paused
 
         release.set()
         await asyncio.gather(tick_first, tick_second)
@@ -281,6 +262,7 @@ def test_scheduler_status_resolves_both_attribute_paths(
 def test_flag_off_start_early_returns_without_seeding_or_starting(
     store: ScheduledResearchJobStore, monkeypatch: pytest.MonkeyPatch, env_flags: Callable[..., None]
 ) -> None:
+    env_flags(**{_SCHEDULER_ENV: "0"})
     ensure_calls: list[object] = []
     monkeypatch.setattr(
         system_jobs, "ensure_system_jobs", lambda *a, **k: ensure_calls.append((a, k))
@@ -297,7 +279,8 @@ def test_flag_off_start_early_returns_without_seeding_or_starting(
 def test_flag_off_crud_works_and_status_reports_all_false(
     client: TestClient, env_flags: Callable[..., None]
 ) -> None:
-    """Without the flag the API still creates/lists/deletes; nothing executes."""
+    """With explicit opt-out the API still supports CRUD."""
+    env_flags(**{_SCHEDULER_ENV: "0"})
     created = client.post(
         "/scheduled-runs",
         json={"id": "job-off", "prompt": "scan", "schedule": "60000"},
@@ -327,7 +310,7 @@ def test_ensure_system_jobs_runs_before_executor_start(
     store: ScheduledResearchJobStore, monkeypatch: pytest.MonkeyPatch, env_flags: Callable[..., None]
 ) -> None:
     """Ordering spy on the real production call path (flag on, spec on)."""
-    env_flags(**{_SCHEDULER_ENV: "1", _MEMORY_JOB_ENV: "1"})
+    env_flags(**{_SCHEDULER_ENV: "1", "VIBE_BR_SYNC_ENABLED": "1"})
     calls: list[str] = []
     real_ensure = system_jobs.ensure_system_jobs
 
@@ -342,7 +325,7 @@ def test_ensure_system_jobs_runs_before_executor_start(
     scheduled_routes._start_scheduled_research_executor()
 
     assert calls == ["ensure", "start"]
-    seeded = store.get(_MEMORY_JOB_ID)
+    seeded = store.get(_BR_JOB_ID)
     assert seeded is not None
     assert seeded.status is JobStatus.PENDING
 
@@ -357,7 +340,7 @@ def test_flag_on_lifespan_seeds_system_jobs_before_first_tick(
     contract (i). The seeded cron job's next fire is a future slot, so the
     tick must not dispatch anything.
     """
-    env_flags(**{_SCHEDULER_ENV: "1", _MEMORY_JOB_ENV: "1"})
+    env_flags(**{_SCHEDULER_ENV: "1", "VIBE_BR_SYNC_ENABLED": "1"})
     monkeypatch.setattr("src.preflight.run_preflight", lambda *_a, **_k: None)
     monkeypatch.setattr("src.config.migrate.migrate_legacy_state", lambda *_a, **_k: None)
     monkeypatch.delenv("API_AUTH_KEY", raising=False)
@@ -379,7 +362,7 @@ def test_flag_on_lifespan_seeds_system_jobs_before_first_tick(
     original_tick = executor.tick
 
     async def _observed_tick(now_ms: int | None = None) -> None:
-        observations.append(store.get(_MEMORY_JOB_ID) is not None)
+        observations.append(store.get(_BR_JOB_ID) is not None)
         first_tick_ran.set()
         await original_tick(now_ms)
 
@@ -393,7 +376,7 @@ def test_flag_on_lifespan_seeds_system_jobs_before_first_tick(
             "first tick observed a store without the enabled system job — "
             "ensure_system_jobs must run before executor start()"
         )
-        seeded = store.get(_MEMORY_JOB_ID)
+        seeded = store.get(_BR_JOB_ID)
         assert seeded is not None
         assert seeded.status is JobStatus.PENDING
         assert dispatches == []
@@ -459,7 +442,7 @@ def test_session_terminal_event_still_reaches_request_sweep(
     bus.emit("s1", "message.delta", {})
     assert swept == []
 
-    for event_type in ("attempt.completed", "attempt.failed", "attempt.cancelled"):
+    for event_type in ("run.completed", "run.failed", "run.cancelled"):
         bus.emit("s1", event_type, {})
     assert swept == ["sweep", "sweep", "sweep"]
 

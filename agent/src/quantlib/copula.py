@@ -10,6 +10,7 @@ import math
 from typing import Literal
 
 import numpy as np
+from scipy.special import exprel
 from scipy.stats import norm, rankdata
 
 __all__ = [
@@ -70,20 +71,25 @@ def clayton_copula_cdf(u: float | np.ndarray, v: float | np.ndarray, theta: floa
     Returns:
         Copula CDF value in [0, 1].
     """
-    if theta <= 0.0:
+    if not math.isfinite(theta) or theta <= 0.0:
         raise ValueError(f"Clayton parameter theta must be strictly positive, got {theta}")
     u_arr = np.asarray(u, dtype=float)
     v_arr = np.asarray(v, dtype=float)
     if np.any((u_arr <= 0.0) | (u_arr > 1.0) | (v_arr <= 0.0) | (v_arr > 1.0)):
         raise ValueError("u and v marginals must be in (0, 1]")
 
-    # Compute in log space so u^{-theta} never overflows for large theta:
-    # log(u^{-theta} + v^{-theta} - 1) = logaddexp(a, b) + log1p(-exp(-logaddexp(a, b)))
-    a = -theta * np.log(u_arr)
-    b = -theta * np.log(v_arr)
-    lse = np.logaddexp(a, b)
-    log_inner = lse + np.log1p(-np.exp(-lse))
-    val = np.exp(-log_inner / theta)
+    if theta < np.finfo(float).tiny:
+        val = u_arr * v_arr
+    else:
+        # Factor out the smaller marginal before taking the power. The
+        # remaining logarithm has argument 1 + exp(-theta*d)*(1-exp(-theta*y)),
+        # where d and y are nonnegative, even at very strong dependence.
+        lower = np.minimum(u_arr, v_arr)
+        upper = np.maximum(u_arr, v_arr)
+        with np.errstate(over="ignore"):
+            weight = np.exp(theta * (np.log(lower) - np.log(upper)))
+            correction = weight * -np.expm1(theta * np.log(upper))
+        val = lower * np.exp(-np.log1p(correction) / theta)
     return float(val) if np.ndim(val) == 0 else val
 
 
@@ -92,7 +98,7 @@ def clayton_tail_dependence(theta: float) -> dict[str, float]:
 
     Lower: lambda_L = 2^{-1/theta}, Upper: lambda_U = 0.
     """
-    if theta <= 0.0:
+    if not math.isfinite(theta) or theta <= 0.0:
         raise ValueError(f"theta must be positive, got {theta}")
     return {
         "lambda_lower": float(2.0 ** (-1.0 / theta)),
@@ -108,7 +114,7 @@ def gumbel_copula_cdf(u: float | np.ndarray, v: float | np.ndarray, theta: float
         v: Uniform marginal in (0, 1].
         theta: Parameter >= 1.0 (models upper tail dependence).
     """
-    if theta < 1.0:
+    if not math.isfinite(theta) or theta < 1.0:
         raise ValueError(f"Gumbel parameter theta must be >= 1.0, got {theta}")
     u_arr = np.asarray(u, dtype=float)
     v_arr = np.asarray(v, dtype=float)
@@ -131,7 +137,7 @@ def gumbel_tail_dependence(theta: float) -> dict[str, float]:
 
     Upper: lambda_U = 2 - 2^{1/theta}, Lower: lambda_L = 0.
     """
-    if theta < 1.0:
+    if not math.isfinite(theta) or theta < 1.0:
         raise ValueError(f"theta must be >= 1.0, got {theta}")
     return {
         "lambda_lower": 0.0,
@@ -141,7 +147,7 @@ def gumbel_tail_dependence(theta: float) -> dict[str, float]:
 
 def frank_copula_cdf(u: float | np.ndarray, v: float | np.ndarray, theta: float) -> float | np.ndarray:
     """Evaluate bivariate Frank copula CDF: C(u, v) = -1/theta * ln(1 + (exp(-theta*u) - 1)*(exp(-theta*v) - 1)/(exp(-theta) - 1))."""
-    if theta == 0.0:
+    if not math.isfinite(theta) or theta == 0.0:
         raise ValueError("Frank parameter theta must be non-zero (theta=0 is independence)")
     u_arr = np.asarray(u, dtype=float)
     v_arr = np.asarray(v, dtype=float)
@@ -154,7 +160,14 @@ def frank_copula_cdf(u: float | np.ndarray, v: float | np.ndarray, theta: float)
     # (e^{|theta|u} - 1)(e^{|theta|v} - 1) overflows to inf from
     # |theta| ~ 355, which is the same failure the positive branch was fixed
     # for and just as reachable (Kendall tau -> -1 is a real regime).
-    if theta > 0:
+    if abs(theta) <= 1:
+        # Cancel theta algebraically before multiplying. exprel(x) is
+        # expm1(x)/x with limit 1. The remaining log1p(x)/x also tends to 1.
+        scale = exprel(-theta * u_arr) * exprel(-theta * v_arr) / exprel(-theta)
+        base = (u_arr * v_arr) * scale
+        x = -theta * base
+        val = base * np.divide(np.log1p(x), x, out=np.ones_like(x), where=x != 0)
+    elif theta > 0:
         s = np.minimum(u_arr, v_arr)
         t = np.maximum(u_arr, v_arr)
         # inner = 1 + e^{-th(t-s)} - e^{-th t} - e^{-th(1-s)} written as a sum
@@ -221,6 +234,8 @@ def fit_copula_from_tau(tau: float, family: Literal["clayton", "gumbel", "gaussi
             * ``theta`` or ``rho`` (float)
             * ``tau`` (float)
     """
+    if not math.isfinite(tau):
+        raise ValueError("Kendall's tau must be finite")
     fam = family.strip().lower()
     if fam == "clayton":
         if tau <= 0.0 or tau >= 1.0:

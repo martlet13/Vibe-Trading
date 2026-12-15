@@ -11,18 +11,20 @@ Strategy extraction → backtest bridge still pending (Phase 4c).
 
 from __future__ import annotations
 
+from src.tools.path_utils import FileRoots
+
 import json
 import logging
 import math
 import re
 from collections import defaultdict, deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import pandas as pd
 
 from backtest.engines._market_hooks import code_currency
-from src.agent.tools import BaseTool
+from src.agent.tools import BaseTool, FileBoundTool
 from src.tools.path_utils import safe_user_path
 from src.tools.trade_journal_parsers import (
     parse_file,
@@ -33,41 +35,7 @@ logger = logging.getLogger(__name__)
 
 # (symbol, from_dt, to_dt) -> factor turning a from_dt price into to_dt's
 # caliber, or None when the symbol has no coverage. See pair_trades_fifo.
-CaliberAdjust = Any
-
-
-def build_frame_adjust(frames: dict[str, pd.DataFrame]):
-    """Build a :data:`CaliberAdjust` from OHLCV frames with adjusted closes.
-
-    The factor between two dates is ``close(to_dt) / close(from_dt)`` on the
-    frame's (adjusted) close, using the last bar on or before each date when
-    the exact date has no bar. Returns ``None`` for symbols or dates the
-    frames do not cover, which leaves that leg raw in the pairing. The frames
-    the shadow run writes are already split/dividend-adjusted on every loader
-    path, so this restates both legs of a roundtrip to one caliber (#15).
-    """
-
-    def _close_on_or_before(frame: pd.DataFrame, dt: pd.Timestamp) -> float | None:
-        if frame is None or frame.empty or "close" not in frame.columns:
-            return None
-        idx = frame.index
-        pos = idx.searchsorted(dt, side="right") - 1
-        if pos < 0:
-            return None
-        value = frame["close"].iloc[pos]
-        return float(value) if pd.notna(value) and float(value) > 0 else None
-
-    def adjust(symbol: str, from_dt, to_dt) -> float | None:
-        frame = frames.get(symbol)
-        if frame is None:
-            return None
-        start = _close_on_or_before(frame, pd.Timestamp(from_dt))
-        end = _close_on_or_before(frame, pd.Timestamp(to_dt))
-        if start is None or end is None:
-            return None
-        return end / start
-
-    return adjust
+CaliberAdjust = Callable[[str, pd.Timestamp, pd.Timestamp], float | None]
 
 
 _ALLOWED_EXT = {".csv", ".xlsx", ".xls"}
@@ -228,10 +196,6 @@ def pair_trades_fifo(
                 "fee": row.fee * (remaining / row.quantity),
             })
     return roundtrips
-
-
-def _safe_div(a: float, b: float) -> float:
-    return float(a) / float(b) if b else 0.0
 
 
 def _compute_profile(df: pd.DataFrame) -> dict[str, Any]:
@@ -672,7 +636,7 @@ def _json_safe(value: Any) -> Any:
 _ANALYSIS_TYPES = frozenset({"full", "profile", "behavior", "strategy"})
 
 
-def analyze_trade_journal(file_path: str, analysis_type: str = "full", filter_expr: str = "") -> str:
+def analyze_trade_journal(file_path: str, analysis_type: str = "full", filter_expr: str = "", *, roots: FileRoots) -> str:
     """Parse a trade journal and return a JSON analysis.
 
     Args:
@@ -699,7 +663,7 @@ def analyze_trade_journal(file_path: str, analysis_type: str = "full", filter_ex
             ensure_ascii=False,
         )
     try:
-        path = safe_user_path(file_path)
+        path = safe_user_path(file_path, roots=roots)
     except ValueError as exc:
         return json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False)
     if not path.exists():
@@ -784,17 +748,20 @@ def _pick_dominant_market(df: pd.DataFrame) -> str:
     return df["market"].value_counts().idxmax()
 
 
-class TradeJournalTool(BaseTool):
+class TradeJournalTool(FileBoundTool, BaseTool):
     """Trade journal analyzer tool (registered via auto-discovery)."""
 
     name = "analyze_trade_journal"
     description = (
-        "Analyze a user's trade journal (CSV/Excel broker export). "
-        "Parses 同花顺/东方财富/富途/generic formats. Returns: "
-        "(1) trading profile — holding days, frequency, win rate, PnL ratio, "
-        "top symbols, market/hourly distribution; "
-        "(2) behavior diagnostics — disposition effect, overtrading, chasing "
-        "momentum, anchoring (each with severity + numeric evidence)."
+        "Analyze a user's trade journal (CSV/Excel broker export). Parses "
+        "Tonghuashun/Eastmoney/Futu/generic formats. Returns: (1) trading profile — holding days, "
+        "frequency, win rate, PnL ratio, top symbols, market/hourly distribution; (2) behavior "
+        "diagnostics — disposition effect, overtrading, chasing momentum, anchoring (each with "
+        "severity + numeric evidence)."
+    )
+    catalog_summary = (
+        "Parse a broker trade-journal export into a trading profile and behavior diagnostics such "
+        "as the disposition effect."
     )
     parameters = {
         "type": "object",
@@ -824,4 +791,5 @@ class TradeJournalTool(BaseTool):
             file_path=kwargs["file_path"],
             analysis_type=kwargs.get("analysis_type") or "full",
             filter_expr=kwargs.get("filter_expr", ""),
+            roots=self.roots,
         )

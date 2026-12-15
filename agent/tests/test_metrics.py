@@ -78,11 +78,6 @@ class TestBarsPerYear:
         # 365 days × 24 hours/day = 8760
         assert calc_bars_per_year("1H", "okx") == 365 * 24
 
-    def test_minute_mootdx(self) -> None:
-        # mootdx is A-share: 252 trading days × 240 minutes/day (regression —
-        # previously fell back to bars_per_day=1, mis-annualising intraday vol)
-        assert calc_bars_per_year("1m", "mootdx") == 252 * 240
-
     def test_minute_futu(self) -> None:
         # futu is equity (HK + A-share): same equity annualisation as akshare
         assert calc_bars_per_year("1m", "futu") == 252 * 240
@@ -148,10 +143,6 @@ class TestBarsPerYear:
     def test_us_fmp(self) -> None:
         assert calc_bars_per_year("1D", "fmp") == 252
         assert calc_bars_per_year("1m", "fmp") == 252 * 390
-
-    def test_us_stooq(self) -> None:
-        assert calc_bars_per_year("1D", "stooq") == 252
-        assert calc_bars_per_year("1m", "stooq") == 252 * 390
 
     def test_us_longbridge(self) -> None:
         assert calc_bars_per_year("1D", "longbridge") == 252
@@ -618,3 +609,10 @@ class TestTurnoverMetrics:
         m = calc_metrics(pd.Series(dtype=float), [], 1_000_000, 252)
         assert m["avg_turnover"] == 0.0
         assert m["total_turnover"] == 0.0
+
+
+def test_empty_run_reports_undefined_tail_ratios_not_zero() -> None:
+    """An Omega of 0 reads as "every return was a loss"; with no sample it is undefined."""
+    m = calc_metrics(pd.Series(dtype=float), [], 1_000_000, 252)
+    assert m["omega_ratio"] is None
+    assert m["tail_ratio"] is None

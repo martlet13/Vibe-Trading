@@ -14,11 +14,13 @@ allowed run roots and symlinks are never followed.
 
 from __future__ import annotations
 
+from src.tools.path_utils import FileRoots
+
 import json
 from pathlib import Path
 from typing import Any
 
-from src.agent.tools import BaseTool
+from src.agent.tools import BaseTool, FileBoundTool
 from src.config.limits import TOOL_RESULT_LIMIT
 from src.config.paths import get_runs_dir
 from src.tools.path_utils import safe_run_dir, safe_run_id
@@ -59,17 +61,45 @@ def _session_of(run_root: Path) -> str | None:
     )
 
 
+def _archive_is_a_listed_child(run_root: Path, children: list[Path]) -> bool:
+    """Whether the turn root's archived backtest is already listed as a child.
+
+    The archive copies a backtest that may sit deeper than one level, may have
+    been removed since, or may live in another allowed root. Only a direct
+    child with the same run card, and the recorded source when the manifest
+    names one, makes the root copy a duplicate.
+
+    Args:
+        run_root: Turn directory holding ``.archived_backtest.json``.
+        children: Direct sub-directories that discovery lists.
+
+    Returns:
+        True when one of ``children`` is the archived backtest itself.
+    """
+    card = _read_json(run_root / "run_card.json", run_root)
+    source = _read_json(run_root / ".archived_backtest.json", run_root).get("source_run_dir")
+    for child in children:
+        if not card or _read_json(child / "run_card.json", run_root) != card:
+            continue
+        if not isinstance(source, str) or child.resolve() == Path(source).resolve():
+            return True
+    return False
+
+
 def _backtests_of(run_root: Path) -> list[dict[str, Any]]:
     """Backtests a turn left: the run itself and its direct sub-directories.
 
-    A turn root that holds an archive manifest is a copy of one of its
-    sub-directories, so it is not listed twice.
+    A turn root that holds an archive manifest is a copy of another backtest;
+    it is listed unless that backtest is one of the listed sub-directories.
     """
-    dirs = [] if (run_root / ".archived_backtest.json").exists() else [run_root]
     try:
-        dirs += sorted(d for d in run_root.iterdir() if _is_plain_dir(d))
+        children = sorted(d for d in run_root.iterdir() if _is_plain_dir(d))
     except OSError:
-        pass
+        children = []
+    duplicate = (run_root / ".archived_backtest.json").exists() and _archive_is_a_listed_child(
+        run_root, children
+    )
+    dirs = ([] if duplicate else [run_root]) + children
     found = []
     for directory in dirs:
         card = _read_json(directory / "run_card.json", run_root)
@@ -115,7 +145,7 @@ def _run_summary(run_root: Path) -> dict[str, Any]:
     return result
 
 
-def _candidates(runs_root: Path):
+def _candidates(runs_root: Path, *, roots: FileRoots):
     """Allowed run directories, newest first."""
     try:
         names = sorted(
@@ -125,13 +155,14 @@ def _candidates(runs_root: Path):
         return
     for name in names[:_MAX_SCAN]:
         try:
-            yield safe_run_dir(str(runs_root / name))
+            yield safe_run_dir(str(runs_root / name), roots=roots)
         except ValueError:
             continue
 
 
 def list_backtest_runs(
     *,
+    roots: FileRoots,
     current_run_dir: str | None = None,
     scope: str = "session",
     run_id: str | None = None,
@@ -161,9 +192,9 @@ def list_backtest_runs(
         limit = min(max(int(limit), 1), _MAX_LIMIT)
         offset = max(int(offset), 0)
         runs = (
-            iter([safe_run_id(run_id)])
+            iter([safe_run_id(run_id, roots=roots)])
             if run_id is not None
-            else _candidates(get_runs_dir())
+            else _candidates(get_runs_dir(), roots=roots)
         )
     except (TypeError, ValueError) as exc:
         return json.dumps({"status": "error", "error": str(exc)})
@@ -199,16 +230,17 @@ def list_backtest_runs(
     )
 
 
-class BacktestRunsTool(BaseTool):
+class BacktestRunsTool(FileBoundTool, BaseTool):
     """Discover the backtests earlier turns and sessions already ran."""
 
     name = "list_backtest_runs"
     description = (
-        "List earlier backtest runs (newest first, paged) with the absolute run_dir of each "
-        "backtest, its dates and headline metrics. Use it in a follow-up turn, or for a "
-        "'[prev_run: ...]' marker, then read artifacts with read_run_artifact(run_dir=...) "
-        "instead of re-running the backtest. Defaults to the current session; scope='all' lists every run."
+        "List earlier backtest runs (newest first, paged) with each run's absolute run_dir, "
+        "dates and headline metrics. Use it in a follow-up turn, or for a '[prev_run: ...]' "
+        "marker, then read artifacts with read_run_artifact(run_dir=...) instead of "
+        "re-running the backtest. Defaults to the current session; scope='all' lists every run."
     )
+    catalog_summary = "List earlier backtest runs with their run_dir and headline metrics so a follow-up can reuse them via read_run_artifact."
     parameters = {
         "type": "object",
         "properties": {
@@ -242,4 +274,5 @@ class BacktestRunsTool(BaseTool):
             run_id=kwargs.get("run_id"),
             limit=kwargs.get("limit", 5),
             offset=kwargs.get("offset", 0),
+            roots=self.roots,
         )

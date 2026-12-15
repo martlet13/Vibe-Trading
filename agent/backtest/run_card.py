@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+from src.utils.json_values import finite_json as _json_safe
 import csv
 import hashlib
 import re
 from decimal import Decimal, InvalidOperation
 import json
-import math
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -175,6 +175,11 @@ def write_run_card(
     warnings: Sequence[str] | None = None,
     artifact_refs: Sequence[Mapping[str, Any]] | None = None,
     tool_traces: Sequence[Mapping[str, Any]] | None = None,
+    benchmark_input: Mapping[str, str] | None = None,
+    calendar_timezones: Mapping[str, str] | None = None,
+    calendar_timezone_groups: Mapping[str, int] | None = None,
+    unsupported_calendar_timezones: Sequence[str] | None = None,
+    quote_currencies: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Write JSON and Markdown run cards for a backtest run.
 
@@ -190,6 +195,12 @@ def write_run_card(
         artifact_refs: Optional IRR-AGL artifact references.
         tool_traces: Optional tool events. Arguments and results are hashed
             before serialization.
+        benchmark_input: Ticker and artifact path for the reference prices used
+            by this run, with a source timezone when applicable.
+        calendar_timezones: Source timezones keyed by price or equity artifact path.
+        calendar_timezone_groups: Instrument groups sharing the original timezone.
+        unsupported_calendar_timezones: Artifacts whose timezone cannot be replayed.
+        quote_currencies: Declared quote currencies keyed by price artifact path.
 
     Returns:
         The run card payload written to ``run_card.json``.
@@ -219,6 +230,27 @@ def write_run_card(
         "model_provenance": model_provenance,
         "artifacts": _list_artifacts(run_dir),
     }
+    if calendar_timezone_groups is not None:
+        card["calendar_timezone_groups"] = dict(calendar_timezone_groups)
+    if unsupported_calendar_timezones:
+        card["unsupported_calendar_timezones"] = list(unsupported_calendar_timezones)
+    if calendar_timezones:
+        card["calendar_timezones"] = dict(calendar_timezones)
+    if quote_currencies:
+        card["quote_currencies"] = dict(quote_currencies)
+    if benchmark_input is not None:
+        card["benchmark_input"] = dict(benchmark_input)
+    if config.get("engine", "daily") == "daily":
+        delay = config.get("intentional_signal_delay_bars", 0)
+        card["signal_timing"] = {
+            "engine_delay_bars": 1,
+            "intentional_signal_delay_bars": delay,
+        }
+        if delay:
+            card["warnings"].append(
+                f"Strategy declares {delay} intentional extra signal-delay bar(s), "
+                "in addition to the engine's next-open execution delay."
+            )
     if "_run_card_bars_per_year" in config:
         card["annualisation"] = {"bars_per_year": config["_run_card_bars_per_year"]}
     normalized_refs = _normalize_artifact_refs(artifact_refs)
@@ -359,16 +391,6 @@ def _serialised_size(value: Any) -> int:
         default=str,
     )
     return len(rendered.encode("utf-8"))
-
-
-def _json_safe(value: Any) -> Any:
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, Mapping):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    return value
 
 
 def _is_scalar(value: Any) -> bool:

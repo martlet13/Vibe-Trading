@@ -113,6 +113,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 from backtest.loaders._http import resolve_min_interval, throttled_get_json
+from src.tools._arguments import coerce_int as _coerce_int
+from src.data_gateway.reads import public_data_read
 from src.agent.tools import BaseTool
 
 logger = logging.getLogger(__name__)
@@ -944,36 +946,6 @@ def _search_events(query: str, limit: int, status: str) -> dict[str, Any]:
     }
 
 
-def _coerce_int(value: Any) -> int | None:
-    """Coerce a parameter to an int, accepting the JSON shapes callers emit.
-
-    An LLM filling a tool call routinely sends ``"10"`` or ``10.0`` where the
-    schema says integer. Those name exactly one integer each, so rejecting them
-    fails a call that was never ambiguous. A fractional number is a different
-    case — it names no integer — and is rejected rather than silently rounded.
-
-    Args:
-        value: Raw parameter value: int, float, or numeric string.
-
-    Returns:
-        The integer, or ``None`` when the value does not name one. Booleans are
-        rejected: ``True`` is an int in Python but never means 1 here.
-    """
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value) if value.is_integer() else None
-    if isinstance(value, str):
-        try:
-            number = float(value.strip())
-        except ValueError:
-            return None
-        return int(number) if number.is_integer() else None
-    return None
-
-
 def _clamp_int(value: Any, *, default: int, low: int, high: int) -> int | None:
     """Validate and clamp an integer parameter.
 
@@ -1003,29 +975,27 @@ class PredictionMarketTool(BaseTool):
     repeatable = True
     is_readonly = True
     description = (
-        "READ-ONLY prediction-market (event-contract) data from Polymarket's "
-        "public endpoints — alternative data for event-driven research. Each "
-        "outcome share settles at $1 or $0, so its price IS the market-implied "
-        "probability: a 0.63 quote means a 63% chance, never $0.63 of exposure. "
-        "Every quote is returned as 'implied_probability' (0-1) plus "
-        "'implied_probability_pct' (0-100). Modes: 'search' (find events by "
-        "keyword), 'event' (one or more events with the markets beneath them), "
-        "'market' (current top-of-book quote and probabilities, optional order-"
-        "book depth), 'history' (implied-probability time series for one "
-        "outcome). CLOSED AND RESOLVED ARE DIFFERENT: every record carries a "
-        f"lifecycle 'status' ({' / '.join(_STATUSES)}) AND a separate "
-        "'resolution' block whose 'state' is 'unresolved' (still trading), "
-        "'pending' (trading ended but nothing states the outcome) or 'resolved' "
-        "(a resolution record exists, named in 'resolution.state_basis'). Never "
-        "report a market as settled on 'status' alone, and never report "
-        "'implied_winning_outcome' as the result — it is a price inference, not "
-        "a settlement. This tool cannot trade and exposes no order or account "
-        "surface. Examples: "
+        "READ-ONLY Polymarket prediction-market (event-contract) data from public "
+        "endpoints, as alternative data for event-driven research. Each outcome share "
+        "settles at $1 or $0, so its price IS the market-implied probability: a 0.63 "
+        "quote means a 63% chance, never $0.63 of exposure. Quotes come as "
+        "'implied_probability' (0-1) and 'implied_probability_pct' (0-100). Modes: "
+        "'search' (events by keyword), 'event' (events with their markets), 'market' "
+        "(top-of-book quote and probabilities, optional order-book depth), 'history' "
+        "(implied-probability series for one outcome). CLOSED AND RESOLVED ARE "
+        f"DIFFERENT: every record has a lifecycle 'status' ({' / '.join(_STATUSES)}) AND "
+        "a separate 'resolution' block whose 'state' is 'unresolved' (still trading), "
+        "'pending' (trading ended, no outcome stated) or 'resolved' (a resolution "
+        "record exists, named in 'resolution.state_basis'). Never report a market as "
+        "settled on 'status' alone, and never report 'implied_winning_outcome' as the "
+        "result: it is a price inference, not a settlement. Cannot trade; exposes no "
+        "order or account surface. Examples: "
         '{"mode": "search", "query": "fed rate cut", "status": "open"} · '
         '{"mode": "market", "ids": ["2774056"], "depth": 5} · '
         '{"mode": "history", "ids": ["2774056"], "interval": "1m", '
         '"outcome": "Yes"}.'
     )
+    catalog_summary = "Polymarket event-contract data (search, quotes, probability history); prices are implied probabilities. Read-only."
     parameters = {
         "type": "object",
         "properties": {
@@ -1034,8 +1004,8 @@ class PredictionMarketTool(BaseTool):
                 "enum": list(_MODES),
                 "description": (
                     "'search' = keyword event search; 'event' = event detail "
-                    "including its markets; 'market' = one market's current "
-                    "implied probabilities and quote; 'history' = one outcome's "
+                    "with its markets; 'market' = one market's implied "
+                    "probabilities and quote; 'history' = one outcome's "
                     "implied-probability time series."
                 ),
             },
@@ -1047,24 +1017,23 @@ class PredictionMarketTool(BaseTool):
                 "type": "array",
                 "items": {"type": "string"},
                 "description": (
-                    "For mode='event': event ids (numeric) or exact event slugs. "
-                    "For mode='market' and mode='history': market ids (numeric), "
-                    "'0x'-prefixed condition ids, or — for history only — CLOB "
-                    f"token ids. Up to {_MAX_IDS} per call — a longer list is "
-                    "truncated and the envelope reports 'ids_dropped'. One "
-                    "failing id is reported in place and does not abort the batch."
+                    "mode='event': event ids (numeric) or exact event slugs. "
+                    "mode='market'/'history': market ids (numeric), "
+                    "'0x'-prefixed condition ids, or (history only) CLOB "
+                    f"token ids. Up to {_MAX_IDS} per call; extras are "
+                    "truncated and reported in 'ids_dropped'. A "
+                    "failing id is reported in place without aborting the batch."
                 ),
             },
             "status": {
                 "type": "string",
                 "enum": ["open", "closed", "any"],
                 "description": (
-                    "mode='search' filter, on TRADING state — the catalogue "
-                    "cannot filter on settlement. 'open' = still trading, "
-                    "'closed' = trading ended (which is NOT the same as "
+                    "mode='search' filter on TRADING state (the catalogue "
+                    "cannot filter on settlement). 'open' = still trading, "
+                    "'closed' = trading ended (NOT the same as "
                     "resolved: check each result's resolution.state), 'any' = "
-                    "no filter. 'resolved' is accepted as a legacy alias for "
-                    "'closed' and behaves identically."
+                    "no filter. 'resolved' is a legacy alias for 'closed'."
                 ),
                 "default": "open",
             },
@@ -1079,9 +1048,8 @@ class PredictionMarketTool(BaseTool):
                 "type": "integer",
                 "description": (
                     "mode='market' order-book levels per side "
-                    f"(0-{_MAX_DEPTH}). 0 (the default) skips the extra book "
-                    "requests; best bid/ask and spread are always returned "
-                    "regardless."
+                    f"(0-{_MAX_DEPTH}). 0 (default) skips the extra book "
+                    "requests; best bid/ask and spread are always returned."
                 ),
                 "default": 0,
             },
@@ -1098,9 +1066,8 @@ class PredictionMarketTool(BaseTool):
             "outcome": {
                 "type": "string",
                 "description": (
-                    "mode='history' outcome name to chart, e.g. 'Yes'. Defaults "
-                    "to the market's first outcome. Ignored when the id is "
-                    "already a CLOB token id."
+                    "mode='history' outcome name, e.g. 'Yes'. Defaults "
+                    "to the market's first outcome; ignored for a CLOB token id."
                 ),
             },
             "max_points": {
@@ -1115,6 +1082,7 @@ class PredictionMarketTool(BaseTool):
         "required": ["mode"],
     }
 
+    @public_data_read()
     def execute(self, **kwargs: Any) -> str:
         """Dispatch one of the four read modes and return a JSON envelope.
 

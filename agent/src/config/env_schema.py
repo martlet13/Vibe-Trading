@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import os
 import types
-from enum import Enum
 
 from typing import Annotated, Any, Literal, Union, get_args, get_origin
 
@@ -36,7 +35,6 @@ __all__ = [
     "AgentTuningConfig",
     "PathConfig",
     "OcrConfig",
-    "MemoryConfig",
 ]
 
 
@@ -171,7 +169,9 @@ class LLMConfig(_EnvBase):
     langchain_max_tokens: int | None = Field(
         alias="LANGCHAIN_MAX_TOKENS", default=None, gt=0
     )
-    anthropic_max_tokens: int | None = Field(alias="ANTHROPIC_MAX_TOKENS", default=None, gt=0)
+    # Use an explicit, configurable output budget so unknown proxy aliases do
+    # not silently inherit the adapter's 4096-token fallback (including thinking).
+    anthropic_max_tokens: int | None = Field(alias="ANTHROPIC_MAX_TOKENS", default=16384, gt=0)
     timeout_seconds: int = Field(alias="TIMEOUT_SECONDS", default=120)
     max_retries: int = Field(alias="MAX_RETRIES", default=2)
     langchain_reasoning_effort: str = Field(alias="LANGCHAIN_REASONING_EFFORT", default="")
@@ -279,9 +279,6 @@ class DataConfig(_EnvBase):
     vibe_trading_data_cache: EnvBool = Field(alias="VIBE_TRADING_DATA_CACHE", default=False)
     vibe_trading_data_cache_root: str = Field(alias="VIBE_TRADING_DATA_CACHE_ROOT", default="")
     aliyun_iqs_api_key: str = Field(alias="ALIYUN_IQS_API_KEY", default="")
-    tickerall_api_key: str = Field(alias="TICKERALL_API_KEY", default="")
-    tickerall_account_id: str = Field(alias="TICKERALL_ACCOUNT_ID", default="")
-    tickerall_base_url: str = Field(alias="TICKERALL_BASE_URL", default="")
     rsshub_base_url: str = Field(alias="RSSHUB_BASE_URL", default="")
     dashscope_api_key: str = Field(alias="DASHSCOPE_API_KEY", default="")
     longbridge_app_key: str = Field(alias="LONGBRIDGE_APP_KEY", default="")
@@ -299,11 +296,14 @@ class DataConfig(_EnvBase):
     market_data_order_hk_equity: str = Field(alias="MARKET_DATA_ORDER_HK_EQUITY", default="")
     market_data_order_india_equity: str = Field(alias="MARKET_DATA_ORDER_INDIA_EQUITY", default="")
     market_data_order_kr_equity: str = Field(alias="MARKET_DATA_ORDER_KR_EQUITY", default="")
+    market_data_order_jp_equity: str = Field(alias="MARKET_DATA_ORDER_JP_EQUITY", default="")
     market_data_order_ca_equity: str = Field(alias="MARKET_DATA_ORDER_CA_EQUITY", default="")
     market_data_order_ar_equity: str = Field(alias="MARKET_DATA_ORDER_AR_EQUITY", default="")
     market_data_order_br_equity: str = Field(alias="MARKET_DATA_ORDER_BR_EQUITY", default="")
     market_data_order_uk_equity: str = Field(alias="MARKET_DATA_ORDER_UK_EQUITY", default="")
     market_data_order_vietnam_equity: str = Field(alias="MARKET_DATA_ORDER_VIETNAM_EQUITY", default="")
+    market_data_order_taiwan_equity: str = Field(alias="MARKET_DATA_ORDER_TAIWAN_EQUITY", default="")
+    market_data_order_europe_equity: str = Field(alias="MARKET_DATA_ORDER_EUROPE_EQUITY", default="")
     market_data_order_crypto: str = Field(alias="MARKET_DATA_ORDER_CRYPTO", default="")
     market_data_order_futures: str = Field(alias="MARKET_DATA_ORDER_FUTURES", default="")
     market_data_order_fund: str = Field(alias="MARKET_DATA_ORDER_FUND", default="")
@@ -325,31 +325,6 @@ class OcrConfig(_EnvBase):
 
     vibe_trading_ocr_engine: str = Field(alias="VIBE_TRADING_OCR_ENGINE", default="auto")
     vibe_trading_ocr_llm_model: str = Field(alias="VIBE_TRADING_OCR_LLM_MODEL", default="")
-
-    @model_validator(mode="before")
-    @classmethod
-    def _alias_legacy_env_vars(cls, data: dict) -> dict:
-        """Backward compat: VIBE_TRADING_OCR_QWEN_MODEL → VIBE_TRADING_OCR_LLM_MODEL.
-
-        Issue #547 requires a deprecation warning when the legacy env var is
-        present. Pydantic alias validation runs before field assignment, so we
-        read the old env var here and forward it to the new field.
-        """
-        import logging
-
-        old_val = os.getenv("VIBE_TRADING_OCR_QWEN_MODEL", "")
-        new_val = (
-            data.get("vibe_trading_ocr_llm_model")
-            or os.getenv("VIBE_TRADING_OCR_LLM_MODEL", "")
-        )
-        if old_val and not new_val:
-            logging.getLogger(__name__).warning(
-                "VIBE_TRADING_OCR_QWEN_MODEL is deprecated; "
-                "use VIBE_TRADING_OCR_LLM_MODEL instead. "
-                "Alias will be removed in a future release."
-            )
-            data["vibe_trading_ocr_llm_model"] = old_val
-        return data
 
 
 # ---------------------------------------------------------------------------
@@ -397,6 +372,29 @@ class APIConfig(_EnvBase):
     vibe_trading_enable_shell_tools: EnvBool = Field(
         alias="VIBE_TRADING_ENABLE_SHELL_TOOLS", default=False,
     )
+    vibe_trading_sandbox_enabled: EnvBool = Field(
+        alias="VIBE_TRADING_SANDBOX_ENABLED", default=False,
+    )
+    vibe_trading_sandbox_network: EnvBool = Field(
+        alias="VIBE_TRADING_SANDBOX_NETWORK", default=False,
+    )
+    vibe_trading_sandbox_backend: str = Field(
+        alias="VIBE_TRADING_SANDBOX_BACKEND", default="",
+    )
+    # Swarm node shell commands (bash, background_run): auto confines them to the
+    # node's workspace when a backend works on this host and otherwise runs them
+    # there unconfined with a notice; required refuses instead; off is the main
+    # agent's VIBE_TRADING_SANDBOX_ENABLED behaviour. A typo fails config loading.
+    vibe_trading_swarm_shell_sandbox: Annotated[
+        Literal["auto", "required", "off"],
+        BeforeValidator(lambda value: value.strip().lower() if isinstance(value, str) else value),
+    ] = Field(alias="VIBE_TRADING_SWARM_SHELL_SANDBOX", default="auto")
+    vibe_trading_hook_timeout_seconds: float = Field(
+        alias="VIBE_TRADING_HOOK_TIMEOUT_SECONDS", default=10.0, gt=0,
+    )
+    vibe_trading_hooks_file: str = Field(
+        alias="VIBE_TRADING_HOOKS_FILE", default="",
+    )
     vibe_trading_allowed_file_roots: str = Field(
         alias="VIBE_TRADING_ALLOWED_FILE_ROOTS", default="",
     )
@@ -418,42 +416,14 @@ class APIConfig(_EnvBase):
 
 
 class SwarmConfig(_EnvBase):
-    """Multi-agent swarm execution parameters.
+    """Desk concurrency, run heartbeat and file handoff limits."""
 
-    Sources: ``src/swarm/worker.py``, ``src/tools/swarm_tool.py``,
-    ``src/swarm/runtime.py``, ``src/swarm/grounding.py``.
-    """
-
-    swarm_worker_timeout: int = Field(alias="SWARM_WORKER_TIMEOUT", default=300)
-    swarm_worker_max_iter: int = Field(alias="SWARM_WORKER_MAX_ITER", default=50)
     swarm_max_workers: int = Field(alias="SWARM_MAX_WORKERS", default=4)
-    swarm_timeout: int = Field(alias="SWARM_TIMEOUT", default=1800)
     swarm_heartbeat_interval_s: float = Field(alias="SWARM_HEARTBEAT_INTERVAL_S", default=3.0)
-    swarm_stream_retry_delay_s: float = Field(alias="SWARM_STREAM_RETRY_DELAY_S", default=1.0)
-    swarm_stream_retry_max_delay_s: float = Field(
-        alias="SWARM_STREAM_RETRY_MAX_DELAY_S", default=30.0, ge=0
+    # Total bytes of upstream-produced files copied into one consumer's workspace.
+    swarm_handoff_max_file_bytes: int = Field(
+        alias="SWARM_HANDOFF_MAX_FILE_BYTES", default=64 * 1024 * 1024, ge=0
     )
-    swarm_worker_retry_base_delay_s: float = Field(
-        alias="SWARM_WORKER_RETRY_BASE_DELAY_S", default=1.0, ge=0
-    )
-    swarm_worker_retry_max_delay_s: float = Field(
-        alias="SWARM_WORKER_RETRY_MAX_DELAY_S", default=30.0, ge=0
-    )
-    swarm_grounding_max_symbols: int = Field(alias="SWARM_GROUNDING_MAX_SYMBOLS", default=8)
-
-    @model_validator(mode="after")
-    def _validate_retry_delays(self) -> SwarmConfig:
-        if self.swarm_worker_retry_max_delay_s < self.swarm_worker_retry_base_delay_s:
-            raise ValueError(
-                "SWARM_WORKER_RETRY_MAX_DELAY_S must be greater than or equal to "
-                "SWARM_WORKER_RETRY_BASE_DELAY_S"
-            )
-        if self.swarm_stream_retry_max_delay_s < self.swarm_stream_retry_delay_s:
-            raise ValueError(
-                "SWARM_STREAM_RETRY_MAX_DELAY_S must be greater than or equal to "
-                "SWARM_STREAM_RETRY_DELAY_S"
-            )
-        return self
 
 
 # ---------------------------------------------------------------------------
@@ -467,18 +437,25 @@ class AgentTuningConfig(_EnvBase):
     Sources: ``src/agent/loop.py``, ``src/providers/content_filter.py``,
     ``src/scheduled_research/executor.py``, ``src/live/order_guard.py``,
     ``src/factors/_backend.py``, ``src/factors/bench_runner.py``,
-    ``src/tools/web_search_tool.py``, ``api_server.py``.
+    ``src/tools/web_search_tool.py``, ``src/tools/spawn_agent_tool.py``,
+    ``api_server.py``.
     """
 
     # Deprecated: counted chars/4 of messages without tool schemas, so no value
     # tuned against it means anything under real-token accounting. Read only to
-    # warn (src/agent/context_budget.py); compaction ignores it.
+    # warn (src/session/context_budget.py); compaction ignores it.
     token_threshold: int = Field(alias="TOKEN_THRESHOLD", default=40000)
     # ReAct loop iteration cap for interactive/web sessions. Heavy pipelines
     # (multi-layer scoring, batch research) legitimately exceed 50 turns.
     vibe_trading_agent_max_iterations: int = Field(
         alias="VIBE_TRADING_AGENT_MAX_ITERATIONS", default=50, ge=1,
     )
+    subagent_max_iter: int = Field(alias="SUBAGENT_MAX_ITER", default=50, ge=1)
+    # Seconds after which the child is cancelled; 0 disables. Cooperative: the
+    # child stops at its next checkpoint, so a tool call it is running finishes
+    # first (a read-only one within VIBE_TRADING_TOOL_TIMEOUT_SECONDS, a write
+    # such as a backtest only when it returns). A parent cancel waits the same.
+    subagent_timeout: float = Field(alias="SUBAGENT_TIMEOUT", default=300.0, ge=0)
     vibe_trading_tool_loading: Literal["eager", "lazy"] = Field(
         alias="VIBE_TRADING_TOOL_LOADING", default="lazy",
     )
@@ -491,6 +468,14 @@ class AgentTuningConfig(_EnvBase):
     vibe_trading_context_max_tokens: int = Field(
         alias="VIBE_TRADING_CONTEXT_MAX_TOKENS", default=200_000, gt=0,
     )
+    # IANA zone the agent writes times in for the user; empty means this
+    # machine's zone (the user's for the CLI and a same-machine Web UI).
+    vibe_trading_user_timezone: str = Field(alias="VIBE_TRADING_USER_TIMEZONE", default="")
+    # Byte cap per user instruction file (AGENTS.md) injected into the system
+    # prompt; a larger file is truncated with a visible marker.
+    vibe_trading_instructions_max_bytes: int = Field(
+        alias="VIBE_TRADING_INSTRUCTIONS_MAX_BYTES", default=32_768, gt=0,
+    )
     vt_heartbeat_interval_s: float = Field(alias="VT_HEARTBEAT_INTERVAL_S", default=3.0)
     vt_reasoning_delta_min_interval_s: float = Field(
         alias="VT_REASONING_DELTA_MIN_INTERVAL_S", default=1.0,
@@ -498,6 +483,21 @@ class AgentTuningConfig(_EnvBase):
     vt_stream_retry_delay_s: float = Field(alias="VT_STREAM_RETRY_DELAY_S", default=1.0)
     vt_stream_retry_max_delay_s: float = Field(
         alias="VT_STREAM_RETRY_MAX_DELAY_S", default=30.0, ge=0
+    )
+    vibe_trading_research_mcp_tools: str = Field(
+        alias="VIBE_TRADING_RESEARCH_MCP_TOOLS", default="",
+    )
+    vibe_trading_managed_worker: EnvBool = Field(
+        alias="VIBE_TRADING_MANAGED_WORKER", default=False,
+    )
+    vibe_trading_background_after_seconds: float = Field(
+        alias="VIBE_TRADING_BACKGROUND_AFTER_SECONDS", default=5.0, ge=0,
+    )
+    vibe_trading_background_limit: int = Field(
+        alias="VIBE_TRADING_BACKGROUND_LIMIT", default=4, ge=1, le=32,
+    )
+    vibe_trading_background_wake: EnvBool = Field(
+        alias="VIBE_TRADING_BACKGROUND_WAKE", default=True,
     )
     vibe_trading_tool_timeout_seconds: float = Field(
         alias="VIBE_TRADING_TOOL_TIMEOUT_SECONDS", default=1800.0,
@@ -507,6 +507,14 @@ class AgentTuningConfig(_EnvBase):
     )
     vibe_trading_run_stall_timeout_seconds: float = Field(
         alias="VIBE_TRADING_RUN_STALL_TIMEOUT_SECONDS", default=1800.0,
+    )
+    # Pacing nudges are disabled until traces separate healthy and over-long
+    # runs well enough to justify a default threshold.
+    vibe_trading_mid_turn_nudge_rounds: int = Field(
+        alias="VIBE_TRADING_MID_TURN_NUDGE_ROUNDS", default=0, ge=0,
+    )
+    vibe_trading_wrap_up_nudge_remaining: int = Field(
+        alias="VIBE_TRADING_WRAP_UP_NUDGE_REMAINING", default=0, ge=0,
     )
     vibe_trading_goal_max_continuations: int = Field(
         alias="VIBE_TRADING_GOAL_MAX_CONTINUATIONS", default=3,
@@ -518,11 +526,23 @@ class AgentTuningConfig(_EnvBase):
     vibe_trading_enable_advisory: EnvBool = Field(
         alias="VIBE_TRADING_ENABLE_ADVISORY", default=False,
     )
+    vibe_trading_paper_auto_settle: EnvBool = Field(
+        alias="VIBE_TRADING_PAPER_AUTO_SETTLE", default=True,
+    )
     vibe_trading_enable_scheduler: EnvBool = Field(
-        alias="VIBE_TRADING_ENABLE_SCHEDULER", default=False,
+        alias="VIBE_TRADING_ENABLE_SCHEDULER", default=True,
     )
     vibe_contextual_identity_constraints: EnvBool = Field(
         alias="VIBE_CONTEXTUAL_IDENTITY_CONSTRAINTS", default=True,
+    )
+    vibe_trading_research_concurrency: int = Field(
+        alias="VIBE_TRADING_RESEARCH_CONCURRENCY", default=2, ge=1,
+    )
+    vibe_trading_research_grace_ms: int = Field(
+        alias="VIBE_TRADING_RESEARCH_GRACE_MS", default=3600000, ge=0,
+    )
+    vibe_trading_research_timeout_ms: int = Field(
+        alias="VIBE_TRADING_RESEARCH_TIMEOUT_MS", default=86400000, ge=1,
     )
     vibe_trading_scheduler_max_consecutive_failures: int = Field(
         alias="VIBE_TRADING_SCHEDULER_MAX_CONSECUTIVE_FAILURES", default=3,
@@ -541,9 +561,6 @@ class AgentTuningConfig(_EnvBase):
     )
     vibe_trading_bench_workers: int = Field(alias="VIBE_TRADING_BENCH_WORKERS", default=0)
     vibe_trading_search_backends: str = Field(alias="VIBE_TRADING_SEARCH_BACKENDS", default="")
-    vibe_trading_search_parallel: EnvBool = Field(
-        alias="VIBE_TRADING_SEARCH_PARALLEL", default=False,
-    )
     vibe_trading_slash_arg_max: int = Field(alias="VIBE_TRADING_SLASH_ARG_MAX", default=600)
     vibe_trading_search_bing_fallback: EnvBool = Field(
         alias="VIBE_TRADING_SEARCH_BING_FALLBACK", default=True,
@@ -595,151 +612,6 @@ class PathConfig(_EnvBase):
 
 
 # ---------------------------------------------------------------------------
-# Memory
-# ---------------------------------------------------------------------------
-
-
-class _MemoryPreset(str, Enum):
-    """Business-friendly memory system presets."""
-
-    OFF = "off"    # All features disabled
-    ON = "on"     # Tier 1: quality + decay + gc
-    FULL = "full"  # Tier 1 + Tier 2: all features
-
-
-_PRESET_FLAGS: dict[str, dict[str, bool]] = {
-    "off": {
-        "quality_enabled": False,
-        "gc_enabled": False,
-        "decay_enabled": False,
-        "hierarchy_enabled": False,
-        "links_enabled": False,
-        "compression_enabled": False,
-        "fts_index_enabled": False,
-    },
-    "on": {
-        "quality_enabled": True,
-        "gc_enabled": True,
-        "decay_enabled": True,
-        "hierarchy_enabled": False,
-        "links_enabled": False,
-        "compression_enabled": False,
-        "fts_index_enabled": False,
-    },
-    "full": {
-        "quality_enabled": True,
-        "gc_enabled": True,
-        "decay_enabled": True,
-        "hierarchy_enabled": True,
-        "links_enabled": True,
-        "compression_enabled": True,
-        "fts_index_enabled": True,
-    },
-}
-
-# Mapping from field name to environment variable alias
-_MEMORY_FLAG_ALIASES: dict[str, str] = {
-    "quality_enabled": "VT_MEMORY_QUALITY",
-    "gc_enabled": "VT_MEMORY_GC",
-    "decay_enabled": "VT_MEMORY_DECAY",
-    "hierarchy_enabled": "VT_MEMORY_HIERARCHY",
-    "links_enabled": "VT_MEMORY_LINKS",
-    "compression_enabled": "VT_MEMORY_COMPRESSION",
-    "fts_index_enabled": "VT_MEMORY_FTS_INDEX",
-}
-
-
-class MemoryConfig(_EnvBase):
-    """Memory lifecycle feature flags.
-
-    Use VT_MEMORY=off|on|full as a business-friendly preset.
-    Individual VT_MEMORY_* flags can override the preset baseline.
-    """
-
-    # Preset: business-friendly one-liner
-    preset: str = Field(default="off", alias="VT_MEMORY")
-
-    # Tier 1 flags
-    quality_enabled: EnvBool = Field(
-        default=False,
-        alias="VT_MEMORY_QUALITY",
-        description="Enable quality scoring and reinforcement",
-    )
-    gc_enabled: EnvBool = Field(
-        default=False,
-        alias="VT_MEMORY_GC",
-        description="Enable garbage collection cycle",
-    )
-    decay_enabled: EnvBool = Field(
-        default=False,
-        alias="VT_MEMORY_DECAY",
-        description="Enable importance decay computation",
-    )
-
-    # Tier 2 flags
-    hierarchy_enabled: EnvBool = Field(
-        default=False, alias="VT_MEMORY_HIERARCHY",
-        description="Enable hierarchical directory routing",
-    )
-    links_enabled: EnvBool = Field(
-        default=False, alias="VT_MEMORY_LINKS",
-        description="Enable BM25 semantic linking",
-    )
-    compression_enabled: EnvBool = Field(
-        default=False, alias="VT_MEMORY_COMPRESSION",
-        description="Enable auto-compression pipeline",
-    )
-    fts_index_enabled: EnvBool = Field(
-        default=False, alias="VT_MEMORY_FTS_INDEX",
-        description="Enable SQLite FTS5 search index",
-    )
-
-    # Scheduled consolidation system job (scheduler unification).
-    # Deliberately NOT listed in the preset flag map or the memory flag alias
-    # map above: the preset machinery only touches fields in the alias map, so
-    # VT_MEMORY=on/full can never silently enable a background timer. This
-    # flag is opt-in on its own; the job it gates also no-ops honestly unless
-    # VT_MEMORY_GC is enabled (see src/memory/consolidation.py).
-    consolidation_enabled: EnvBool = Field(
-        default=False, alias="VT_MEMORY_CONSOLIDATION",
-        description="Enable the daily memory-consolidation system job",
-    )
-
-    @model_validator(mode="before")
-    @classmethod
-    def _apply_preset(cls, data: Any) -> Any:
-        """Apply VT_MEMORY preset as baseline; explicit flags override."""
-        if not isinstance(data, dict):
-            return data
-
-        # Determine preset value from env or constructor data
-        preset_val = (
-            os.environ.get("VT_MEMORY")
-            or data.get("VT_MEMORY")
-            or data.get("preset")
-            or "off"
-        )
-        preset_val = preset_val.strip().lower()
-        if preset_val not in _PRESET_FLAGS:
-            preset_val = "off"
-
-        baseline = _PRESET_FLAGS[preset_val]
-
-        # For each flag: use explicit env var if set, otherwise apply preset
-        for field_name, env_alias in _MEMORY_FLAG_ALIASES.items():
-            # If user explicitly set this env var, don't override
-            if os.environ.get(env_alias) is not None:
-                continue
-            # If explicitly passed in constructor data, don't override
-            if field_name in data or env_alias in data:
-                continue
-            # Apply preset baseline using field name
-            data[field_name] = baseline[field_name]
-
-        return data
-
-
-# ---------------------------------------------------------------------------
 # Top-level composition
 # ---------------------------------------------------------------------------
 
@@ -752,7 +624,7 @@ class EnvConfig(_EnvBase):
 
         cfg = EnvConfig()
         cfg.llm.timeout_seconds   # 120
-        cfg.swarm.swarm_timeout   # 1800
+        cfg.swarm.swarm_max_workers   # 4
     """
 
     llm: LLMConfig = Field(default_factory=LLMConfig)
@@ -762,7 +634,6 @@ class EnvConfig(_EnvBase):
     agent_tuning: AgentTuningConfig = Field(default_factory=AgentTuningConfig)
     paths: PathConfig = Field(default_factory=PathConfig)
     ocr: OcrConfig = Field(default_factory=OcrConfig)
-    memory: MemoryConfig = Field(default_factory=MemoryConfig)
 
     @model_validator(mode="after")
     def _resolve_api_key_alias(self) -> "EnvConfig":

@@ -27,6 +27,7 @@ import pytest
 
 # (tool, param) pairs that are list/dict-typed in agent/mcp_server.py.
 LIST_DICT_PARAMS = {
+    "alpha_bench": ("costs",),
     "start_research_goal": ("criteria",),
     "add_goal_evidence": (
         "symbol_universe",
@@ -35,12 +36,11 @@ LIST_DICT_PARAMS = {
         "contradicts_claim_ids",
     ),
     "update_research_goal_status": ("audit",),
-    "analyze_options_payoff": ("legs", "scenario_iv_values"),
-    "run_swarm": ("variables",),
+    "analyze_options_payoff": ("legs", "scenario_iv_values", "expiry_spot_values", "alternatives"),
+    "run_desk": ("variables", "proposal"),
     "get_market_data": ("codes",),
     "get_fund_flow": ("codes",),
     "get_stock_profile": ("sections",),
-    "run_shadow_backtest": ("markets",),
 }
 
 
@@ -120,11 +120,38 @@ def test_coerce_json_string_passes_through_everything_else(mcp_server) -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_run_desk_accepts_structured_variables_sent_as_json(mcp_server, monkeypatch):
+    def kickoff(playbook, **kwargs):
+        assert playbook.definition_id == "builtin/investment_committee"
+        assert "target: NVDA.US" in playbook.goal
+        assert "market: US" in playbook.goal
+        return "mcp-desk"
+
+    monkeypatch.setattr("src.desk.lead.start_desk_run", kickoff)
+    result = asyncio.run(mcp_server.mcp.call_tool("run_desk", {
+        "prompt": "请用投委研究台分析 NVDA.US",
+        "variables": '{"target":"NVDA.US","market":"US"}',
+    }))
+    assert '"run_id": "mcp-desk"' in _text(result)
+
+
+def test_run_desk_composes_without_launching(mcp_server, tmp_path, monkeypatch):
+    monkeypatch.setenv("VIBE_TRADING_HOME", str(tmp_path))
+    result = asyncio.run(mcp_server.mcp.call_tool("run_desk", {
+        "action": "compose", "prompt": "Compare funds",
+        "proposal": '{"title":"Review","seats":[{"id":"fund","role":"fund_selection"}],"sections":["Risk"]}',
+    }))
+    assert '"status": "saved"' in _text(result)
+    assert "/desk/edit?id=user/" in _text(result)
+    assert not (tmp_path / "swarm" / "runs").exists()
+
+
 def test_optional_string_list_is_coerced(mcp_server, tmp_path, monkeypatch) -> None:
-    """run_shadow_backtest.markets as a JSON string must not fail validation."""
+    """start_research_goal.criteria as a JSON string must not fail validation."""
     from src.goal import GoalStore
 
-    monkeypatch.setattr(mcp_server, "_goal_store", GoalStore(db_path=tmp_path / "g.db"))
+    injected_store = GoalStore(db_path=tmp_path / "g.db")
+    monkeypatch.setattr(mcp_server, "_get_goal_store", lambda: injected_store)
     monkeypatch.setattr(mcp_server, "_mcp_session_id", None)
 
     result = asyncio.run(
@@ -159,7 +186,8 @@ def test_real_containers_still_work(mcp_server, tmp_path, monkeypatch) -> None:
     """Well-behaved clients sending real arrays/objects are unaffected."""
     from src.goal import GoalStore
 
-    monkeypatch.setattr(mcp_server, "_goal_store", GoalStore(db_path=tmp_path / "g.db"))
+    injected_store = GoalStore(db_path=tmp_path / "g.db")
+    monkeypatch.setattr(mcp_server, "_get_goal_store", lambda: injected_store)
     monkeypatch.setattr(mcp_server, "_mcp_session_id", None)
 
     result = asyncio.run(
@@ -278,3 +306,25 @@ def test_live_mirrored_tools_declare_the_array_params_this_covers(mcp_server) ->
             assert mcp_server._declares_json_container(properties[param]), (
                 f"{tool_name}.{param} is no longer a JSON container"
             )
+
+
+def test_mcp_collar_and_full_calculation_results(mcp_server, tmp_path, monkeypatch):
+    import json
+    monkeypatch.setenv("VIBE_TRADING_HOME", str(tmp_path))
+    monkeypatch.setattr(mcp_server, "_registry", None)
+    result = asyncio.run(mcp_server.mcp.call_tool("analyze_options_payoff", {
+        "legs": [{"option_type": "put", "strike": 150, "qty": 1, "premium": 7.2},
+                 {"option_type": "call", "strike": 200, "qty": -1, "premium": 4.35}],
+        "entry_spot": 166.19, "expiry_days": 63, "underlying_qty": 1,
+        "price_as_of": "2026-11-12"}))
+    payload = json.loads(_text(result))
+    assert payload["summary"]["loss_unbounded"] is False
+    assert payload["calculation_basis"]["price_as_of"] == "2026-11-12"
+    result = asyncio.run(mcp_server.mcp.call_tool("quantlib_call", {
+        "action": "call", "module": "risk", "function": "drawdown_series",
+        "kwargs": {"equity": [100 + i / 100 for i in range(6000)]}}))
+    receipt = json.loads(_text(result))
+    path = Path(receipt["_result_file"]["path"])
+    assert path.is_relative_to(tmp_path)
+    saved = json.loads(path.read_text())
+    assert len(saved["result"]["__series__"]["values"]) == 6000

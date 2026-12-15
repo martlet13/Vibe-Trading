@@ -52,7 +52,6 @@ from src.api.security import (  # noqa: F401, E402
     _configured_api_key,
     _consume_sse_ticket,
     _default_gateway_ips,
-    _env_shell_tools_enabled,
     _host_without_port,
     _is_allowed_loopback_host,
     _is_local_client,
@@ -143,12 +142,18 @@ async def _run_startup_preflight() -> None:
         _migrate.migrate_legacy_state()  # one-time pre-#904 state move; must never block startup
     except Exception:  # pragma: no cover — best-effort
         logging.getLogger(__name__).warning("Legacy state migration failed", exc_info=True)
+    from src.desk.entry import migrate_presets_best_effort
+
+    await asyncio.to_thread(migrate_presets_best_effort)
     run_preflight(console)
     # Sole scheduler start point (single-writer invariant, scheduler-unification
     # T12): this lifespan call is the only production site that starts the
     # scheduled-research kernel, exactly once per process, and it seeds the
     # protected system jobs into the store before the first tick can run
     # (order + flag-off early-return documented on the callee).
+    from src.scheduling import automation
+
+    automation.start()
     _start_scheduled_research_executor()
     from src.config.accessor import get_env_config
 
@@ -163,7 +168,12 @@ async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
         await _run_startup_preflight()
         yield
     finally:
-        await _stop_scheduled_research_on_shutdown()
+        from src.scheduling import automation
+
+        try:
+            await _stop_scheduled_research_on_shutdown()
+        finally:
+            await automation.stop()
         # Reap background work this host owns before its runtime disappears.
         # Read the existing service rather than _get_session_service(): a
         # shutdown must not create the very object it is trying to release.
@@ -212,14 +222,11 @@ register_attribution_routes(app)
 from src.api.sessions_routes import register_sessions_routes  # noqa: E402
 register_sessions_routes(app)
 
-from src.api.research_artifact_routes import register_research_artifact_routes  # noqa: E402
-register_research_artifact_routes(app)
+from src.api.research_lab_routes import register_research_lab_routes  # noqa: E402
+register_research_lab_routes(app, require_auth, require_settings_write_auth)
 
-from src.api.sessions_routes import (  # noqa: F401, E402
-    _goal_store,
-    _live_action_frame_from_tool_result,
-    _mandate_proposal_frame_from_tool_result,
-)
+from src.api.project_routes import register_project_routes  # noqa: E402
+register_project_routes(app, require_auth, require_settings_write_auth)
 
 # --- System ---
 from src.api.system_routes import register_system_routes  # noqa: E402
@@ -234,16 +241,10 @@ register_settings_routes(app)
 from src.api.settings_routes import (  # noqa: F401, E402
     _baostock_supported,
     _baostock_installed,
-    _load_llm_providers,
 )
 
 from src.api.custom_provider_routes import register_custom_provider_routes  # noqa: E402
 register_custom_provider_routes(app, require_local_or_auth, require_settings_write_auth)
-
-from src.api.pixel_office_routes import register_pixel_office_routes  # noqa: E402
-register_pixel_office_routes(app, require_local_or_auth, require_settings_write_auth)
-from src.api.strategy_adaptation_routes import register_strategy_adaptation_routes  # noqa: E402
-register_strategy_adaptation_routes(app, require_settings_write_auth)
 
 # --- Uploads ---
 from src.api.uploads_routes import register_uploads_routes  # noqa: E402
@@ -268,10 +269,11 @@ from src.api.channels_routes import (  # noqa: F401, E402
 )
 
 # --- Swarm ---
-from src.api.swarm_routes import register_swarm_routes  # noqa: E402
-register_swarm_routes(app)
+from src.api.desk_run_routes import register_desk_run_routes  # noqa: E402
+register_desk_run_routes(app)
+from src.api.desk_routes import register_desk_routes  # noqa: E402
+register_desk_routes(app)
 
-from src.api.swarm_routes import _get_swarm_runtime  # noqa: F401, E402
 
 # --- Live trading ---
 from src.api.live_routes import register_live_routes  # noqa: E402

@@ -22,7 +22,6 @@ from fastapi.testclient import TestClient
 import api_server
 from src.api import system_routes
 
-
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -55,10 +54,9 @@ def test_live_returns_healthy(local_client: TestClient):
     assert body["service"] == "Vibe-Trading API"
 
 
-def test_health_is_backward_compatible_alias(local_client: TestClient):
+def test_health_alias_is_removed(local_client: TestClient):
     resp = local_client.get("/health")
-    assert resp.status_code == 200
-    assert resp.json()["status"] == "healthy"
+    assert resp.status_code == 404
 
 
 def test_ready_returns_200_when_provider_ready(
@@ -87,12 +85,12 @@ def test_ready_returns_503_when_provider_not_ready(
 
 def test_readiness_helper_real_missing_credential(monkeypatch: pytest.MonkeyPatch):
     """The un-mocked helper flags a configured provider with no credential."""
-    import src.providers.llm as llm
     from src.config.accessor import reset_env_config
+    from src.providers import settings
 
     # Neutralize the .env reload inside _sync_provider_env so the test fully
     # controls the environment (otherwise a machine-local OPENAI_API_KEY leaks in).
-    monkeypatch.setattr(llm, "_ensure_dotenv", lambda: None)
+    monkeypatch.setattr(settings, "_ensure_dotenv", lambda: None)
     monkeypatch.setenv("LANGCHAIN_PROVIDER", "openai")
     monkeypatch.setenv("LANGCHAIN_MODEL_NAME", "gpt-4o-mini")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -134,11 +132,12 @@ def test_readiness_helper_missing_provider(monkeypatch: pytest.MonkeyPatch):
 # ---------------------------------------------------------------------------
 
 
-def test_correlation_requires_auth_for_remote_client(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("endpoint", ["/correlation/analysis", "/api/system/update"])
+def test_system_routes_require_auth_for_remote_client(monkeypatch: pytest.MonkeyPatch, endpoint):
     """A non-loopback caller with a configured key but no token is rejected."""
     monkeypatch.setattr(api_server, "_API_KEY", "server-secret")
     remote = TestClient(api_server.app, client=("203.0.113.9", 51000))
-    resp = remote.get("/correlation", params={"codes": "AAPL,SPY"})
+    resp = remote.get(endpoint, params={"codes": "AAPL,SPY"})
     assert resp.status_code == 401
 
 
@@ -151,11 +150,11 @@ def test_correlation_allows_local_and_masks_generic_error(
     def _boom(**_kwargs):
         raise RuntimeError("sensitive internal detail: db=prod host=10.0.0.5")
 
-    monkeypatch.setattr(corr, "compute_correlation_matrix", _boom)
-    resp = local_client.get("/correlation", params={"codes": "AAPL,SPY"})
-    assert resp.status_code == 500
+    monkeypatch.setattr(corr, "compute_correlation_analysis", _boom)
+    resp = local_client.get("/correlation/analysis", params={"codes": "AAPL,SPY"})
+    assert resp.status_code == 502
     detail = resp.json()["detail"]
-    assert detail == "Correlation computation failed"
+    assert detail == "Data request failed. Check data-source connectivity and retry."
     assert "sensitive internal detail" not in detail
 
 
@@ -168,8 +167,8 @@ def test_correlation_value_error_still_surfaces_message(
     def _bad(**_kwargs):
         raise ValueError("Not enough overlapping history")
 
-    monkeypatch.setattr(corr, "compute_correlation_matrix", _bad)
-    resp = local_client.get("/correlation", params={"codes": "AAPL,SPY"})
+    monkeypatch.setattr(corr, "compute_correlation_analysis", _bad)
+    resp = local_client.get("/correlation/analysis", params={"codes": "AAPL,SPY"})
     assert resp.status_code == 400
     assert resp.json()["detail"] == "Not enough overlapping history"
 
@@ -182,7 +181,7 @@ def test_correlation_rate_limit_returns_429(
 
     monkeypatch.setattr(
         corr,
-        "compute_correlation_matrix",
+        "compute_correlation_analysis",
         lambda **_kwargs: {"labels": ["AAPL", "SPY"], "matrix": [[1.0, 0.5], [0.5, 1.0]]},
     )
     # Tighten the limiter to make the boundary cheap and deterministic.
@@ -192,9 +191,9 @@ def test_correlation_rate_limit_returns_429(
         system_routes._SlidingWindowRateLimiter(max_requests=2, window_seconds=60.0),
     )
 
-    ok1 = local_client.get("/correlation", params={"codes": "AAPL,SPY"})
-    ok2 = local_client.get("/correlation", params={"codes": "AAPL,SPY"})
-    blocked = local_client.get("/correlation", params={"codes": "AAPL,SPY"})
+    ok1 = local_client.get("/correlation/analysis", params={"codes": "AAPL,SPY"})
+    ok2 = local_client.get("/correlation/analysis", params={"codes": "AAPL,SPY"})
+    blocked = local_client.get("/correlation/analysis", params={"codes": "AAPL,SPY"})
 
     assert ok1.status_code == 200
     assert ok2.status_code == 200
@@ -213,8 +212,6 @@ def test_correlation_rate_limiter_is_per_client(monkeypatch: pytest.MonkeyPatch)
 @pytest.mark.parametrize(
     ("path", "module_name", "function_name"),
     [
-        ("/correlation", "backtest.correlation", "compute_correlation_matrix"),
-        ("/correlation/regime", "backtest.regime", "compute_regime_timeline"),
         ("/correlation/analysis", "backtest.correlation", "compute_correlation_analysis"),
     ],
 )
@@ -243,7 +240,7 @@ def test_slow_analysis_does_not_block_other_api_requests(
             analysis = asyncio.create_task(client.get(path, params={"codes": "AAPL,SPY"}))
             try:
                 assert await asyncio.to_thread(started.wait, 2)
-                health = await client.get("/health")
+                health = await client.get("/live")
                 assert health.status_code == 200
                 assert not finished.is_set(), "Analysis blocked the API event loop"
             finally:
@@ -253,3 +250,41 @@ def test_slow_analysis_does_not_block_other_api_requests(
             assert response.json()["labels"] == ["AAPL", "SPY"]
 
     asyncio.run(probe())
+
+
+@pytest.mark.parametrize("latest,available", [("99.0.0", True), ("0.0.1", False)])
+def test_update_check_preserves_install_kind(local_client, monkeypatch, latest, available):
+    from src import update
+
+    monkeypatch.setattr(update, "fetch_latest_version", lambda: latest)
+    monkeypatch.setattr(update, "detect_install_kind", lambda: "editable")
+    response = local_client.get("/api/system/update")
+    assert response.status_code == 200
+    assert response.json() == {
+        "current_version": api_server.APP_VERSION,
+        "latest_version": latest, "available": available,
+        "method": "container" if any(update.Path(p).exists() for p in ("/.dockerenv", "/run/.containerenv")) else "editable",
+    }
+
+
+def test_update_check_failure_is_not_up_to_date(local_client, monkeypatch):
+    from src import update
+
+    def unavailable():
+        raise ValueError("private upstream detail")
+
+    monkeypatch.setattr(update, "fetch_latest_version", unavailable)
+    response = local_client.get("/api/system/update")
+    assert response.status_code == 503
+    assert "private" not in response.text
+
+
+@pytest.mark.parametrize("payload", [None, [], {"info": None}, {"info": {"version": 99}}])
+def test_update_rejects_malformed_upstream_payload(local_client, monkeypatch, payload):
+    from src import update
+
+    response = httpx.Response(200, json=payload, request=httpx.Request("GET", update.PYPI_JSON_URL))
+    monkeypatch.setattr(update.requests, "get", lambda *a, **k: response)
+    result = local_client.get("/api/system/update")
+    assert result.status_code == 503
+    assert result.json() == {"detail": "Could not check for updates. Try again later."}

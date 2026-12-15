@@ -9,8 +9,7 @@ import pkgutil
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import ModuleType
-from typing import Any
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from src.config.schema import ChannelsConfig
 
@@ -309,56 +308,3 @@ def discover_plugins(
                 "Failed to load channel plugin '%s': %s", ep.name, exc, exc_info=True
             )
     return plugins
-
-
-def discover_enabled(
-    enabled_names: set[str],
-    *,
-    _names: list[str] | None = None,
-    _include_all_external: bool = False,
-) -> dict[str, type[BaseChannel]]:
-    """Return channels whose module names are in *enabled_names*.
-
-    Uses cheap ``pkgutil.iter_modules`` to list names, then imports only
-    those that match — skipping the heavy third-party SDK imports of
-    unneeded channels.
-    """
-    names = _names if _names is not None else discover_channel_names()
-    result: dict[str, type[BaseChannel]] = {}
-    for modname in names:
-        if modname not in enabled_names:
-            continue
-        try:
-            result[modname] = load_channel_class(modname)
-        except ImportError as exc:
-            logger.debug(
-                "Skipping built-in channel '%s': %s", modname, exc, exc_info=True
-            )
-
-    external = discover_plugins(None if _include_all_external else enabled_names)
-    shadowed = set(external) & set(result)
-    if shadowed:
-        logger.warning(
-            "Plugin(s) shadowed by built-in channels (ignored): %s", shadowed
-        )
-    if _include_all_external:
-        result.update({k: v for k, v in external.items() if k not in shadowed})
-    else:
-        result.update(
-            {
-                k: v
-                for k, v in external.items()
-                if k not in shadowed and k in enabled_names
-            }
-        )
-
-    return result
-
-
-def discover_all() -> dict[str, type[BaseChannel]]:
-    """Return all channels: built-in (pkgutil) merged with external (entry_points).
-
-    Built-in channels take priority — an external plugin cannot shadow a built-in name.
-    """
-    names = discover_channel_names()
-    return discover_enabled(set(names), _names=names, _include_all_external=True)

@@ -11,13 +11,20 @@ registry for a recording fake, so nothing reaches SEC / Polymarket / arXiv.
 
 from __future__ import annotations
 
+from src.product.tool_policy import ToolPolicy
+from src.config.accessor import get_env_config
+
+
 import asyncio
+import json
 import importlib
 import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
+from src.agent.tools import BaseTool, ToolRegistry
+from src.product.resources.hooks import HookDecision
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -45,9 +52,23 @@ KNOWN_MUTATING_MCP_TOOLS = frozenset(
         "add_goal_evidence",
         "alpha_bench",
         "backtest",
-        "refresh_strategy_evidence",
-        "adapt_strategy",
-        "run_swarm",
+        # Starts, pins, cancels and deletes local history datasets (#2497);
+        # no broker or order path.
+        "history_data",
+        # Only simulated accounts and research artifacts. The MCP contract
+        # below exercises the actual wrapper and rejects broker arguments.
+        "paper_trade",
+        # Writes only saved research jobs and sandbox backtest artifacts;
+        # request actions cannot place or cancel broker orders.
+        "research_lab",
+        # Research projects (#2518): the MCP tool takes only adapt and
+        # refresh_evidence, which replaced adapt_strategy and
+        # refresh_strategy_evidence (the project store and its disposable
+        # regime-evidence cache; no broker or order path).
+        "project_write",
+        # Starts or cooperatively cancels local Desk research.
+        "run_desk",
+        "desk_runs",
         "start_research_goal",
         "trading_select_connection",
         "update_research_goal_status",
@@ -117,7 +138,7 @@ def test_mirrored_tool_names_match_the_agent_side_registry() -> None:
     """
     from src.tools import build_registry
 
-    registry = build_registry()
+    registry = build_registry(policy=ToolPolicy.from_config(get_env_config()))
 
     for name in MIRRORED_TOOL_NAMES:
         assert (
@@ -192,6 +213,34 @@ def test_order_placing_tools_are_never_exposed_via_mcp() -> None:
     ), f"Order-placing tools leaked onto the MCP surface: {sorted(leaked)}"
 
 
+def test_paper_mcp_writes_local_ledger_only(tmp_path, monkeypatch):
+    from fastmcp import Client
+
+    monkeypatch.setenv("VIBE_TRADING_HOME", str(tmp_path))
+    mod = _import_mcp_server()
+
+    async def exercise():
+        async with Client(mod.mcp) as client:
+            async def submit(action, **params):
+                result = await client.call_tool("paper_trade", {"action": action, "params": params})
+                return json.loads(result.content[0].text)
+
+            params = dict(label="Test", base_currency="USD", cash=1000, request_id="create-1")
+            assert "error" in await submit("create", **params, environment="live")
+            assert "error" in await submit("place_order", broker="ibkr")
+            assert not (tmp_path / "paper" / "paper.db").exists()
+            account = await submit("create", **params)
+            aid = account["id"]
+            assert "error" in await submit("order", account_id=aid, symbol="AAPL.US", side="buy",
+                                           qty=1, request_id="order-1", connection_id="live")
+            result = await client.call_tool("paper_account", {"action": "show", "account_id": aid})
+            state = json.loads(result.content[0].text)
+            assert state["id"] == aid and not state["orders"] and not state["fills"]
+
+    asyncio.run(exercise())
+    assert (tmp_path / "paper" / "paper.db").is_file()
+
+
 def test_no_unexpected_mutating_tool_is_exposed_via_mcp() -> None:
     """No tool with ``is_readonly=False`` may join the MCP surface.
 
@@ -202,7 +251,7 @@ def test_no_unexpected_mutating_tool_is_exposed_via_mcp() -> None:
     """
     from src.tools import build_registry
 
-    registry = build_registry()
+    registry = build_registry(policy=ToolPolicy.from_config(get_env_config()))
 
     exposed_mutating = {
         name
@@ -251,16 +300,96 @@ def test_register_mirrored_tool_refuses_a_non_readonly_class(caplog) -> None:
 # ---------------------------------------------------------------------------
 
 
-class _RecordingRegistry:
+class _RecordingRegistry(ToolRegistry):
     """Stand-in for the local tool registry that records the forwarded call."""
 
     def __init__(self) -> None:
+        super().__init__(policy=ToolPolicy.from_config(get_env_config()))
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
     def execute(self, name: str, params: dict[str, Any]) -> str:
         """Record the call and return a JSON envelope like the real registry."""
         self.calls.append((name, params))
         return '{"status": "ok"}'
+
+
+@pytest.mark.parametrize("outcome", ["policy", "hook", "error", "success"])
+def test_direct_mcp_tool_uses_policy_then_hooks(monkeypatch, outcome) -> None:
+    from types import SimpleNamespace
+
+    from fastmcp import Client
+    from fastmcp.exceptions import ToolError
+
+    mod = _import_mcp_server()
+    tool_name = "get_research_goal"
+    steps = []
+
+    def policy(name, params):
+        steps.append(("policy", name))
+        assert params == {"session_id": "caller-session"}
+        return outcome != "policy", "policy refused the call", {"session_id": "prepared-session"}
+
+    def hook(event, payload):
+        steps.append((event, payload["tool_name"]))
+        assert payload["arguments"] == {"session_id": "prepared-session"}
+        if event == "PostToolUse":
+            assert payload["status"] == ("error" if outcome == "error" else "ok")
+            assert "sample-private-value" not in payload["result"]
+        return HookDecision(
+            event, "deny" if outcome == "hook" else "allow", reason="hook refused the call",
+        )
+
+    def get_snapshot(session_id):
+        steps.append(("execute", tool_name))
+        assert session_id == "prepared-session"
+        if outcome == "error":
+            raise RuntimeError("probe failed with api_key=sample-private-value")
+        return {"title": "probe", "api_key": "sample-private-value"}
+
+    registry = ToolRegistry(policy=ToolPolicy.from_config(get_env_config()))
+    monkeypatch.setattr(registry, "check_policy", policy)
+    registry.hooks = SimpleNamespace(run=hook)
+    monkeypatch.setattr(mod, "_registry", registry)
+    injected_store = SimpleNamespace(get_current_snapshot=get_snapshot)
+    monkeypatch.setattr(mod, "_get_goal_store", lambda: injected_store)
+
+    async def call():
+        async with Client(mod.mcp) as client:
+            return await client.call_tool(tool_name, {"session_id": "caller-session"})
+
+    expected = [("policy", tool_name)]
+    if outcome != "policy":
+        expected.append(("PreToolUse", tool_name))
+    if outcome in {"policy", "hook"}:
+        with pytest.raises(ToolError, match=f"{outcome} refused the call"):
+            asyncio.run(call())
+    else:
+        if outcome == "error":
+            with pytest.raises(ToolError, match="probe failed") as excinfo:
+                asyncio.run(call())
+            assert "sample-private-value" not in str(excinfo.value)
+        else:
+            result = asyncio.run(call())
+            assert "sample-private-value" not in result.content[0].text
+        expected.extend([("execute", tool_name), ("PostToolUse", tool_name)])
+    assert steps == expected
+
+
+def test_key_gated_diagnostic_uses_the_parent_registry_policy(monkeypatch) -> None:
+    mod = _import_mcp_server()
+
+    class DiagnosticTool(BaseTool):
+        name = "diagnostic_probe"
+
+        def execute(self, **kwargs):
+            pytest.fail("denied diagnostic tool executed")
+
+    monkeypatch.setenv("VIBE_TRADING_DENY_TOOL_PREFIXES", "diagnostic_")
+    registry = ToolRegistry(policy=ToolPolicy.from_config(get_env_config()))
+    monkeypatch.setattr(mod, "_registry", registry)
+    monkeypatch.setattr(mod, "_key_gated_tool_classes", lambda: {DiagnosticTool.name: DiagnosticTool})
+    result = json.loads(mod._execute_key_gated(DiagnosticTool.name, {}))
+    assert result == {"status": "error", "skipped": True, "error": "diagnostic_probe is disabled by the active tool policy"}
 
 
 def test_mirrored_call_reaches_the_registry_with_clean_params(monkeypatch) -> None:
@@ -365,3 +494,31 @@ def test_mirrored_call_params_filter() -> None:
         "a": "x",
         "b": 0,
     }
+
+
+def test_wire_tool_result_scrubs_both_mcp_representations(monkeypatch):
+    from fastmcp import Client
+
+    mod = _import_mcp_server()
+    recorder = _RecordingRegistry()
+    monkeypatch.setattr(recorder, "execute", lambda *_: '{"api_key":"fixture-private","count":3}')
+    monkeypatch.setattr(mod, "_registry", recorder)
+
+    async def call():
+        async with Client(mod.mcp) as client:
+            return await client.call_tool("research_papers", {"mode": "search", "query": "test"})
+
+    result = asyncio.run(call())
+    for text in (result.content[0].text, result.structured_content["result"]):
+        assert json.loads(text) == {"api_key": "[redacted]", "count": 3}
+
+
+def test_mcp_project_write_takes_only_adapt_and_refresh_evidence() -> None:
+    """The MCP project_write cannot save, link, attach, enable, disable or scan."""
+    import json
+
+    import mcp_server
+
+    for action in ("save", "link", "attach", "detach", "enable", "disable", "scan"):
+        reply = json.loads(mcp_server.project_write(action=action, id="idea_000000000001"))
+        assert reply["status"] == "error" and "adapt or refresh_evidence" in reply["error"], action

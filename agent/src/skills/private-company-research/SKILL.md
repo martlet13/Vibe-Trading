@@ -1,7 +1,8 @@
 ---
 name: private-company-research
 category: analysis
-description: "Deep research framework for pre-IPO / private companies (Ant Group, SpaceX, Stripe, ByteDance...). Six analyst lenses — business model, financial forensics, competitive landscape, risk & governance, tech & IP, alternative-data signals — run in parallel via run_swarm, then cross-validated for signal consistency before any verdict. Built around the core challenge of private-company work: information is scarce, so every data point carries a confidence label (high / medium / low), inference is shown separately from fact, and 'I don't know' is a valid output. Outputs a fair-value range, exit-path analysis, and an information-gap map. Use for any unlisted company where you need to judge what the business is actually worth."
+tools: [run_desk, web_search, report_audit]
+description: "Valuation research on unlisted or pre-IPO companies: confidence-labelled evidence, six parallel Desk lenses, fair-value range and exit paths. Use only for private companies."
 ---
 
 # Private-Company Research: Multi-Lens Deep Framework
@@ -29,7 +30,7 @@ Private companies are where AI bias is worst. Watch for:
 
 ## Execution
 
-Six lenses, best run **in parallel** (via `run_swarm`, one worker per lens; or sequentially via `web_search`):
+Six lenses, best run **in parallel** (in Desk (formerly Swarm) via one worker per lens; or sequentially via `web_search`):
 
 | Role | Lens |
 |------|------|
@@ -148,7 +149,7 @@ Save via `write_file` to `reports/{company}/{company}-private-{YYYYMMDD}.md`. Ru
 
 ## Key Principles
 
-1. **6 lenses in parallel** (`run_swarm`, or sequential).
+1. **6 lenses in parallel** (in Desk via or sequential).
 2. **Transparent derivation** — show the math and assumptions; don't hand-wave numbers.
 3. **Cross-validate** — key data ≥2 sources; conflicts all listed.
 4. **Signal-consistency check** — mandatory cross-lens check at synthesis.

@@ -24,7 +24,13 @@ import sys
 import tempfile
 
 CANARY_SYMBOLS = {
-    "akshare": "601398.SH",
+    # akshare's A-share history is Eastmoney push2his, the host the eastmoney
+    # canary already probes, and push2his rate-limits the runner IP after a
+    # single request ("当前 IP 被临时限流", akshare's message on 2026-11-23 and
+    # 2026-11-30, 5 minutes after eastmoney's probe). Probe akshare where it is
+    # the only network source instead: Chinese futures, via Sina
+    # (FALLBACK_CHAINS["futures"] is akshare then local).
+    "akshare": "RB0.SHFE",
     "baostock": "sh.601398",
     "binance": "BTC-USDT",
     "ccxt": "BTC-USDT",
@@ -33,7 +39,6 @@ CANARY_SYMBOLS = {
     "okx": "BTC-USDT",
     "pykrx": "005930.KS",
     "sina": "AAPL.US",
-    "stooq": "AAPL.US",
     "tencent": "601398.SH",
     "wallex": "BTC-TMN",
     # These loaders require the project's explicit US suffix; using bare
@@ -47,11 +52,6 @@ EXCLUDED_PUBLIC_SOURCES = {
     # Reads the local SQLite store that `python -m src.br_data sync` fills
     # from B3's COTAHIST files; it never calls a network endpoint itself.
     "b3_cotahist": "local br-data store, synced separately",
-    # Retired 2026-10-08 (HKUDS/Vibe-Trading#1729): TDX servers stopped
-    # answering the mootdx/tdxpy client protocol in 2026-07
-    # (mootdx/mootdx#157) and upstream is dormant. The loader stays
-    # registered for explicit use but is out of the default chain.
-    "mootdx": "upstream TDX protocol dead since 2026-07 (mootdx/mootdx#157)",
 }
 DEPENDENCIES = {
     "akshare": "akshare",
@@ -61,6 +61,13 @@ DEPENDENCIES = {
     "yfinance": "yfinance",
 }
 FRESHNESS_DAYS = 14
+#: A venue that refuses the runner's region answers HTTP 451 and says so
+#: (Binance: "Service unavailable from a restricted location"). Both parts are
+#: required: a bare 451 or a bare phrase is not enough to excuse a source.
+_REGION_BLOCK_RE = re.compile(r"\b451\b.*restricted location", re.IGNORECASE)
+#: Statuses that do not fail the lane. ``region_blocked`` is still reported
+#: with its evidence; it means "not observable from this runner", not healthy.
+PASSING_STATUSES = frozenset({"healthy", "region_blocked"})
 WINDOW_DAYS = 21
 
 #: A row carries at most this many loader warnings, each capped and sanitized.
@@ -233,6 +240,8 @@ def probe(source: str, today: date) -> dict:
         loaders_logger.removeHandler(collector)
     if collector.messages and result["status"] != "healthy":
         result["evidence"] = collector.messages
+        if any(_REGION_BLOCK_RE.search(message) for message in collector.messages):
+            result |= {"status": "region_blocked", "reason": "http_451_restricted_location"}
     return result
 
 
@@ -285,6 +294,7 @@ def run_source(source: str, today: date, timeout: float) -> dict:
             result = json.loads(output.read_text(encoding="utf-8"))
             if not isinstance(result, dict) or result.get("status") not in {
                 "healthy",
+                "region_blocked",
                 "invalid",
                 "stale",
                 "missing_dependency",
@@ -325,7 +335,7 @@ def main() -> int:
             "excluded": EXCLUDED_PUBLIC_SOURCES,
             "sources": rows,
         }
-        exit_code = int(bool(errors) or any(row["status"] != "healthy" for row in rows))
+        exit_code = int(bool(errors) or any(row["status"] not in PASSING_STATUSES for row in rows))
         for row in rows:
             print(f"{row['source']}: {row['status']}")
     args.output.parent.mkdir(parents=True, exist_ok=True)

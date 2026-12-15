@@ -11,7 +11,9 @@ from typing import Any
 
 import pytest
 
-from src.agent.grounding import GroundingLedger
+from evals.grounding import GroundingLedger
+from src.config.accessor import get_env_config
+from src.tools.path_utils import FileRoots
 from src.tools import orderflow_tool
 from src.tools.orderflow_tool import OrderFlowTool
 
@@ -144,7 +146,7 @@ def test_tool_metadata():
 def test_figures_quoted_from_the_tool_are_grounded(venue, tmp_path: Path):
     result = OrderFlowTool().execute(symbol="BTC-USDT")
     data = json.loads(result)["data"]
-    ledger = GroundingLedger(run_dir=tmp_path, user_message="Покажи ордерфлоу BTC-USDT")
+    ledger = GroundingLedger(roots=FileRoots.from_config(get_env_config().api), run_dir=tmp_path, user_message="Покажи ордерфлоу BTC-USDT")
     ledger.ingest_tool_result(tool_name="orderflow", arguments={"symbol": "BTC-USDT"},
                               result=result, call_id="of-1", success=True)
     poc = data["profile"]["poc_price"]

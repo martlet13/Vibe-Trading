@@ -23,7 +23,6 @@ from src.live import pending_action as pending_state
 from src.live import sdk_order_gate as gate
 from src.live.daily_count import read_daily_count
 from src.live.enforcement import OrderIntent
-from src.live.pending_action import load_pending_action, pending_action_path
 from src.live.mandate.model import (
     AssetClass,
     ConsentMeta,
@@ -32,6 +31,7 @@ from src.live.mandate.model import (
     Mandate,
     UniverseConstraint,
 )
+from src.live.pending_action import load_pending_action, pending_action_path
 from src.trading import service
 from src.trading.connectors.alpaca import sdk as alpaca_sdk
 from src.trading.connectors.longbridge import credentials as lb_credentials
@@ -373,7 +373,7 @@ def test_exact_recovery_precedes_current_policy_blockers(monkeypatch, blocker) -
     if blocker == "missing_mandate":
         monkeypatch.setattr(gate, "load_mandate", lambda broker: None)
     elif blocker == "expired":
-        monkeypatch.setattr(gate, "_is_expired", lambda mandate: True)
+        monkeypatch.setattr(gate, "mandate_expired", lambda mandate: True)
     else:
         monkeypatch.setattr(gate, "halt_flag_set", lambda broker: True)
 
@@ -807,6 +807,34 @@ def test_service_place_order_live_routes_through_gate(monkeypatch) -> None:
     assert out["status"] == "blocked"
     assert conn.placed == []
     assert out["environment"] == "live"
+
+
+def test_service_cancel_live_routes_through_live_action_gate(monkeypatch) -> None:
+    """A live cancel reaches the connector only through the shared action gate."""
+    conn = _FakeConnector()
+    conn.cancelled = []
+    conn.cancel_order = lambda config, order_id, **kwargs: (
+        conn.cancelled.append((order_id, kwargs)) or {"status": "ok", "order_id": order_id}
+    )
+    conn.build_config = lambda profile_config, overrides: object()
+    monkeypatch.setattr(service, "_sdk_module", lambda connector: conn)
+    seen: dict[str, object] = {}
+
+    def fake_execute_live_action(**kwargs):
+        seen.update(kwargs)
+        return {"status": "ok", "gated": True}
+
+    monkeypatch.setattr(gate, "execute_live_action", fake_execute_live_action)
+    out = service.cancel_order(
+        "OID-1", "alpaca-live-trade", symbol="AAPL", session_id="session-1"
+    )
+
+    assert out["gated"] is True
+    assert conn.cancelled == []
+    assert seen["remote_tool"] == "cancel_order"
+    assert seen["risk_reducing"] is True
+    assert seen["session_id"] == "session-1"
+    assert seen["audit_kind"] == "order_cancelled"
 
 
 def test_no_longbridge_live_trade_profile() -> None:

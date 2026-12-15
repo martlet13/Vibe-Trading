@@ -1,6 +1,6 @@
 ---
 name: order-flow
-description: "Crypto order-flow reading with the orderflow tool (Bybit/Binance, spot or USDT perpetual): book imbalance and walls, delta, CVD, footprint imbalances, volume profile (POC / value area), absorption and CVD divergence — the readings platforms like ATAS show, from public exchange data."
+description: "Crypto order-flow reading with the orderflow tool on Bybit or Binance: book imbalance and walls, delta, CVD, footprint imbalances, volume profile, absorption and CVD divergence."
 category: analysis
 ---
 

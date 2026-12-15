@@ -14,6 +14,7 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from backtest.loaders.yahoo_client import get_quote_summary
+from src.data_gateway.reads import public_data_read
 from src.agent.tools import BaseTool
 
 logger = logging.getLogger(__name__)
@@ -297,6 +298,10 @@ class StockProfileTool(BaseTool):
         'get_stock_profile(ticker="AAPL.US", '
         'sections=["key_stats", "financials"]).'
     )
+    catalog_summary = (
+        "Fetch Yahoo Finance key stats, analyst estimates and ownership for US/HK/UK/AR/BR "
+        "listings; prices: get_market_data."
+    )
     parameters = {
         "type": "object",
         "properties": {
@@ -326,6 +331,7 @@ class StockProfileTool(BaseTool):
         "required": ["ticker"],
     }
 
+    @public_data_read()
     def execute(self, **kwargs: Any) -> str:
         """Fetch and shape the requested profile sections for one ticker.
 

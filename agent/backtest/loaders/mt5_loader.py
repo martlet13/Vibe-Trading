@@ -30,8 +30,9 @@ from typing import Any
 
 import pandas as pd
 
-from backtest.loaders.base import cached_loader_fetch, validate_date_range, validate_ohlc
+from backtest.loaders.base import cached_loader_fetch, label_intraday_bars, validate_date_range, validate_ohlc
 from backtest.loaders.registry import register
+from src.data_gateway.reads import availability_probe
 
 logger = logging.getLogger(__name__)
 
@@ -151,6 +152,14 @@ def _resolve_broker_symbol(mt5: ModuleType, code: str) -> str | None:
     )
     matches = sorted({m for m in matches if m and m.upper().startswith(base)})
     if len(matches) > 1:
+        # Several account-type variants (Exness ``XAUUSDm`` / ``XAUUSD247m``):
+        # the user's configured ``symbol_suffix`` picks the exact one.
+        suffix = _read_mt5_config().get("symbol_suffix")
+        if isinstance(suffix, str) and suffix.strip():
+            wanted = (base + suffix.strip()).upper()
+            exact = [m for m in matches if m.upper() == wanted]
+            if len(exact) == 1:
+                return exact[0]
         logger.warning("mt5: ambiguous broker symbol %r; specify the exact native symbol", code)
         return None
     if not matches:
@@ -191,6 +200,7 @@ class DataLoader:
     def __init__(self) -> None:  # never raises — registry availability contract
         pass
 
+    @availability_probe
     def is_available(self) -> bool:
         """SDK importable AND the terminal attach succeeded (cached)."""
         return _import_mt5() is not None and _ensure_initialized()
@@ -230,6 +240,10 @@ class DataLoader:
                     end_date=end_date,
                     fields=None,
                     fetch=lambda c=clean: self._fetch_one(c, start_date, end_date, timeframe_name),
+                )
+                frame = label_intraday_bars(
+                    frame, source=self.name, code=clean, interval=str(interval).strip(),
+                    start_date=start_date, end_date=end_date,
                 )
             except Exception as exc:  # noqa: BLE001 - one symbol never poisons the batch
                 logger.warning("mt5: fetch failed for %s: %s", clean, exc)

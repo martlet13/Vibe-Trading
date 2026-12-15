@@ -11,18 +11,19 @@ from src import preflight
 
 def _configure_llm_preflight(monkeypatch) -> None:
     """Install a minimal OpenAI-compatible provider environment for preflight tests."""
-    import src.providers.llm as llm
+    from src.providers import settings
+    from src.providers import diagnostics
 
     monkeypatch.setenv("LANGCHAIN_PROVIDER", "openai")
     monkeypatch.setenv("LANGCHAIN_MODEL_NAME", "gpt-test")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://example.test/v1")
     monkeypatch.delenv("OPENAI_API_BASE", raising=False)
-    monkeypatch.setattr(llm, "_ensure_dotenv", lambda: None)
-    monkeypatch.setattr(llm, "_sync_provider_env", lambda: None)
+    monkeypatch.setattr(settings, "_ensure_dotenv", lambda: None)
+    monkeypatch.setattr(settings, "_sync_provider_env", lambda: None)
     monkeypatch.setattr(
-        llm,
+        diagnostics,
         "provider_diagnostics",
-        lambda: {
+        lambda *, policy: {
             "base_url": "https://example.test/v1",
             "timeout_seconds": 120,
             "max_retries": 2,
@@ -80,18 +81,19 @@ def test_copilot_preflight_uses_sdk_auth_instead_of_openai_base_url(
 ) -> None:
     """Copilot has no OpenAI base URL because the official SDK owns transport."""
     import src.providers.copilot_auth as copilot_auth
-    import src.providers.llm as llm
+    from src.providers import settings
+    from src.providers import diagnostics
 
     monkeypatch.setenv("LANGCHAIN_PROVIDER", "copilot")
     monkeypatch.setenv("LANGCHAIN_MODEL_NAME", "claude-sonnet-5")
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     monkeypatch.delenv("OPENAI_API_BASE", raising=False)
-    monkeypatch.setattr(llm, "_ensure_dotenv", lambda: None)
-    monkeypatch.setattr(llm, "_sync_provider_env", lambda: None)
+    monkeypatch.setattr(settings, "_ensure_dotenv", lambda: None)
+    monkeypatch.setattr(settings, "_sync_provider_env", lambda: None)
     monkeypatch.setattr(
-        llm,
+        diagnostics,
         "provider_diagnostics",
-        lambda: {
+        lambda *, policy: {
             "base_url": "https://api.githubcopilot.com",
             "timeout_seconds": 120,
             "max_retries": 2,
@@ -154,3 +156,25 @@ def test_content_filter_threshold_default(monkeypatch) -> None:
     assert result.name == "Content Filter Threshold"
     assert result.status == "ready"
     assert "5%" in result.message
+
+
+def test_preflight_contacts_no_data_source(monkeypatch) -> None:
+    """Only the LLM provider is contacted at startup (#2178)."""
+    import src.data_gateway.reads as reads
+    import src.data_gateway.skill_sources as skill_sources
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("preflight contacted a data source")
+
+    monkeypatch.setattr(reads, "public_http_get", refuse)
+    monkeypatch.setattr(skill_sources, "yahoo_ticker", refuse)
+    monkeypatch.setattr(
+        preflight,
+        "_check_llm_provider",
+        lambda: preflight.CheckResult(name="LLM", status="ready", message="", impact=""),
+    )
+
+    names = [result.name for result in preflight.run_preflight()]
+
+    assert "OKX API" not in names and "yfinance" not in names
+    assert names[0] == "LLM"

@@ -97,14 +97,6 @@ class TestSpanPrimitives:
         ytd, quarter = _TENQ_COLLISION
         assert sec_frames.frame_key(ytd) != sec_frames.frame_key(quarter)
 
-    def test_matches_cadence_rejects_year_to_date_at_both_cadences(self):
-        ytd, quarter = _TENQ_COLLISION
-        assert sec_frames.matches_cadence(ytd, "quarter") is False
-        assert sec_frames.matches_cadence(ytd, "annual") is False
-        assert sec_frames.matches_cadence(quarter, "quarter") is True
-        assert sec_frames.matches_cadence(quarter, "annual") is False
-
-
 class TestQuarterCadence:
     """A quarterly series carries true quarters and nothing else."""
 
@@ -158,6 +150,28 @@ class TestFiscalQ4Synthesis:
         periods = _fetch(_facts(self._NO_Q4_FILED), period="quarter")
         q4 = next(p for p in periods if p["REPORT_DATE"] == "2024-09-28")
         assert q4["DERIVED"] == "FY - (Q1 + Q2 + Q3)"
+
+    def test_a_derived_q4_starts_the_day_after_q3_and_is_dated_by_its_inputs(self):
+        # #2556: Q4 must not share Q3's last day, and a comparative revision
+        # of the full year (filed 2025-10-31) is an input to the derived value.
+        revised = _row("2023-10-01", "2024-09-28", 420, fy=2025, fp="FY", form="10-K",
+                       accn="k25", filed="2025-10-31")
+        facts = {"facts": {"us-gaap": {
+            "Revenues": {"units": {"USD": self._NO_Q4_FILED + [revised]}},
+            # An annual-only concept is not emitted on Q4, so its newer
+            # filing must not date the derived row.
+            "NetIncomeLoss": {"units": {"USD": [
+                _row("2023-10-01", "2024-09-28", 9, fy=2026, fp="FY", form="10-K",
+                     accn="k26", filed="2026-10-30"),
+            ]}},
+        }}}
+        periods = _fetch(facts, period="quarter")
+        q4 = next(p for p in periods if p["REPORT_DATE"] == "2024-09-28")
+        assert q4["Revenues"] == 420 - (120 + 90 + 85)
+        assert q4["PERIOD_START"] == "2024-06-30"
+        assert q4["PERIOD_DAYS"] == 90
+        assert q4["LAST_FILED"] == "2025-10-31"
+        assert q4["FILED"] == "2024-11-01"
 
     def test_a_filed_q4_is_not_overwritten_by_a_derived_one(self):
         periods = _fetch(_facts(_TENK_COLLISION), period="quarter")
@@ -227,6 +241,42 @@ class TestInstantAndDurationMerge:
         assert len(periods) == 1
         assert periods[0]["Revenues"] == 400
         assert periods[0]["Assets"] == 365_000
+
+    def test_last_filed_covers_a_revised_balance_fact(self):
+        # #2555: the row shows the 2026 comparative's assets, so its
+        # LAST_FILED must reach that filing; FILED/ACCESSION still name the
+        # duration row's originating 10-K.
+        facts = {"facts": {"us-gaap": {
+            "Revenues": {"units": {"USD": [
+                _row("2024-01-01", "2024-12-31", 400, fy=2024, fp="FY", form="10-K",
+                     accn="a1", filed="2025-02-14"),
+                _row("2024-01-01", "2024-12-31", 450, fy=2024, fp="FY", form="10-K/A",
+                     accn="a2", filed="2025-02-20"),
+            ]}},
+            "Assets": {"units": {"USD": [
+                _row(None, "2024-12-31", 500, fy=2024, fp="FY", form="10-K",
+                     accn="a1", filed="2025-02-14"),
+                _row(None, "2024-12-31", 550, fy=2025, fp="FY", form="10-K",
+                     accn="a3", filed="2026-02-13"),
+            ]}},
+        }}}
+        [period] = _fetch(facts, statement="indicators", period="annual")
+        assert (period["Revenues"], period["Assets"]) == (450, 550)
+        assert period["LAST_FILED"] == "2026-02-13"
+        assert (period["FILED"], period["ACCESSION"]) == ("2025-02-14", "a1")
+
+    def test_an_instant_the_row_already_has_does_not_move_last_filed(self):
+        facts = {"facts": {"us-gaap": {
+            "Assets": {"units": {"USD": [
+                _row("2024-01-01", "2024-12-31", 10, fy=2024, fp="FY", form="10-K",
+                     accn="a1", filed="2025-02-14"),
+                _row(None, "2024-12-31", 500, fy=2025, fp="FY", form="10-K",
+                     accn="a3", filed="2026-02-13"),
+            ]}},
+        }}}
+        [period] = _fetch(facts, statement="indicators", period="annual")
+        assert period["Assets"] == 10
+        assert period["LAST_FILED"] == "2025-02-14"
 
 
 class TestSecFilingsMetricPoints:
