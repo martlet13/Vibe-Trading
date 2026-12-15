@@ -36,6 +36,7 @@ from key_value.aio.stores.filetree import FileTreeStore, FileTreeV1KeySanitizati
 from mcp import types as mcp_types
 from mcp.shared.auth import OAuthMetadata
 from pydantic_core import PydanticSerializationError, to_jsonable_python
+from src.data_gateway.guidance import MCP_DATA_GUIDANCE
 
 from src.agent.tools import BaseTool
 from src.config.schema import (
@@ -237,6 +238,7 @@ def _make_cache_key(server_name: str, server_config: "MCPServerConfig") -> tuple
         str(server_config.args or []),
         str(sorted((server_config.env or {}).items())),
         str(sorted(server_config.enabled_tools or [])),
+        str(sorted(server_config.readonly_tools or [])),
         _fingerprint(server_config.url or ""),
         _fingerprint(str(sorted((server_config.headers or {}).items()))),
         _fingerprint_auth(server_config.auth),
@@ -246,8 +248,8 @@ def _make_cache_key(server_name: str, server_config: "MCPServerConfig") -> tuple
 def invalidate_mcp_specs_cache() -> None:
     """Clear the MCP tool discovery cache.
 
-    Called by SwarmRuntime at the start of each run to ensure fresh
-    discovery when operator config may have changed between runs.
+    Desk refreshes discovery before loading explicitly requested remote tools
+    so a change in server capabilities takes effect between runs.
     """
     with _MCP_SPECS_LOCK:
         _MCP_SPECS_CACHE.clear()
@@ -299,6 +301,9 @@ class MCPRemoteToolSpec:
             These are advisory hints from a possibly-untrusted server and must
             never be the sole basis for relaxing safety — the live classification
             layer (P1) treats them as one tier behind the curated map.
+        operator_readonly: The operator listed this tool in the server's
+            ``readonly_tools``; it is then classified read-only like a tool
+            whose server sends ``readOnlyHint=True``.
     """
 
     server_name: str
@@ -307,6 +312,7 @@ class MCPRemoteToolSpec:
     description: str
     parameters: dict[str, Any]
     annotations: mcp_types.ToolAnnotations | None = None
+    operator_readonly: bool = False
 
 
 def build_mcp_tool_wrappers(
@@ -614,6 +620,7 @@ class MCPServerAdapter:
                     description=(tool.description or f"Remote MCP tool {tool.name} from {self.server_name}."),
                     parameters=normalize_mcp_tool_schema(getattr(tool, "inputSchema", None)),
                     annotations=getattr(tool, "annotations", None),
+                    operator_readonly=_tool_is_enabled(tool.name, self.server_config.readonly_tools or []),
                 )
             )
 
@@ -853,7 +860,7 @@ class MCPRemoteTool(BaseTool):
         self._adapter = adapter
         self._spec = spec
         self.name = spec.local_name
-        self.description = spec.description
+        self.description = spec.description + "\n\n" + MCP_DATA_GUIDANCE
         self.parameters = spec.parameters
 
     def execute(self, **kwargs: Any) -> str:

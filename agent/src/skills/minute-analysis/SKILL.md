@@ -1,7 +1,8 @@
 ---
 name: minute-analysis
-description: Minute-level data analysis and backtesting. Retrieves minute candlesticks through OKX/Tushare/yfinance and can be used both for analysis and as input to the backtest engine.
+description: "Intraday minute-bar analysis and backtests: intervals, sources and indicator templates. Use when the question needs bars shorter than a day."
 category: strategy
+tools: [backtest]
 ---
 # Minute-Level Data Analysis and Backtesting
 
@@ -40,10 +41,10 @@ For minute-level backtests, simply add the `interval` field in `config.json`:
 ## OKX Minute Candlestick API
 
 ```python
-import requests
+from src.data_gateway.reads import public_http_get
 import pandas as pd
 
-resp = requests.get("https://www.okx.com/api/v5/market/candles", params={
+resp = public_http_get("https://www.okx.com/api/v5/market/candles", params={
     "instId": "BTC-USDT",
     "bar": "1m",       # 1m/5m/15m/30m/1H/4H
     "limit": "300",    # At most 300 rows per request
@@ -93,9 +94,3 @@ hourly_vol = df.set_index("ts").resample("1h")["vol"].sum()
 - Tushare minute endpoints require a score >= 2000. If the score is insufficient, the API returns empty data
 - Timestamps are Unix timestamps in milliseconds and should be converted with `unit="ms"`
 - Transaction costs for minute strategies should be set lower (for example 0.05% instead of 0.1%) because intraday trading is frequent
-
-## Dependencies
-
-```bash
-pip install pandas numpy requests
-```

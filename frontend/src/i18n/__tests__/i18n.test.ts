@@ -104,6 +104,17 @@ function collectStrings(
 
 const VAR_RE = /\{\{(\w+)\}\}/g;
 const enStrings = collectStrings(en as unknown as Record<string, unknown>);
+describe("benchmark guidance", () => {
+  // The single-asset message names the universe it was given and no roster: a
+  // hard-coded "choose CSI 300, S&P 500 or NIFTY 100" went stale whenever the
+  // backend registry changed, so the options list is the only place they appear.
+  it.each([["en", en] as const, ...Object.entries(locales)])("%s single-asset message is generic", (_code, locale) => {
+    const value = collectStrings(locale as Record<string, unknown>)["analysis.ready_single_asset"] ?? "";
+
+    expect(value).toContain("{{universe}}");
+    expect(value).not.toMatch(/btc|csi\s*300|s&p|nifty|sp500/i);
+  });
+});
 
 describe("i18n interpolation parity", () => {
   it.each(Object.entries(locales))(

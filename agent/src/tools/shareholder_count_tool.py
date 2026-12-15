@@ -19,6 +19,8 @@ from typing import Any
 
 from backtest.loaders.eastmoney_client import datacenter_rejection, get_json, resolve_secid
 from src.agent.tools import BaseTool
+from src.data_gateway.reads import public_data_read
+from src.tools.report_cells import optional_float as _to_number
 
 # Eastmoney datacenter report endpoint + the two shareholder-number reports:
 # the per-period detail report (one row per disclosure, what max_periods pages
@@ -50,13 +52,16 @@ class ShareholderCountTool(BaseTool):
 
     name = "get_shareholder_count"
     description = (
-        "Fetch mainland A-share shareholder count history (股东户数) from the "
-        "Eastmoney datacenter: holder count per disclosed period, the change "
-        "against the previous disclosed period (absolute and percent; the "
-        "interval varies and each row states its own prev_period_end), and "
-        "average holding (shares and market value) per account on the newest "
-        "row. Markets: China A-shares only (.SH / .SZ / .BJ). "
-        'Example: {"code": "600519.SH"}.'
+        "Fetch mainland A-share shareholder count history (number of shareholder accounts) from "
+        "the Eastmoney datacenter: holder count per disclosed period, the change against the "
+        "previous disclosed period (absolute and percent; the interval varies and each row states "
+        "its own prev_period_end), and average holding (shares and market value) per account on "
+        "the newest row. Markets: China A-shares only (.SH / .SZ / .BJ). Example: {\"code\": "
+        "\"600519.SH\"}."
+    )
+    catalog_summary = (
+        "Fetch A-share shareholder-account counts per disclosed period with period-over-period "
+        "change; China A-shares only."
     )
     parameters = {
         "type": "object",
@@ -80,6 +85,7 @@ class ShareholderCountTool(BaseTool):
         "required": ["code"],
     }
 
+    @public_data_read()
     def execute(self, **kwargs: Any) -> str:
         """Resolve the symbol, query the report, and return a JSON envelope.
 
@@ -284,16 +290,6 @@ def _clean_date(value: Any) -> str | None:
     if not isinstance(value, str) or not value.strip():
         return None
     return value.strip().split(" ", 1)[0]
-
-
-def _to_number(value: Any) -> float | None:
-    """Coerce a datacenter cell to ``float``, or ``None`` when absent/non-numeric."""
-    if value is None or value == "":
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def _error(message: str) -> str:

@@ -20,7 +20,9 @@ from typing import Any
 
 from backtest.loaders import eastmoney_client
 from src.agent.tools import BaseTool
+from src.data_gateway.reads import public_data_read
 from src.tools import tushare_fallbacks
+from src.tools.report_cells import optional_float as _to_float
 
 logger = logging.getLogger(__name__)
 
@@ -90,16 +92,6 @@ def _clamp_days(days: Any) -> int:
     return min(value, _MAX_DAYS)
 
 
-def _to_float(value: Any) -> float | None:
-    """Convert a raw cell to ``float``, returning ``None`` on missing/garbage."""
-    if value is None or value == "":
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def _normalize_row(raw: dict[str, Any]) -> dict[str, Any]:
     """Project one datacenter row onto our headline-balance schema.
 
@@ -130,13 +122,14 @@ class MarginTradingTool(BaseTool):
 
     name = "get_margin_trading"
     description = (
-        "Fetch an A-share stock's daily margin-trading (融资融券) balances from "
+        "Fetch an A-share stock's daily margin-trading (financing and short-selling) balances from "
         "Eastmoney's public datacenter: outstanding financing balance, financing "
         "buy amount, securities-lending balance, and combined RZRQ balance, one "
         "row per trading day (most recent first). Read-only, no credentials, "
         "Mainland China A-shares only (SH/SZ). "
         'Example: get_margin_trading(code="600519.SH", days=30).'
     )
+    catalog_summary = "Daily margin-financing and short-selling balances for one A-share stock (Eastmoney); SH/SZ only."
     parameters = {
         "type": "object",
         "properties": {
@@ -160,6 +153,7 @@ class MarginTradingTool(BaseTool):
         "required": ["code"],
     }
 
+    @public_data_read()
     def execute(self, **kwargs: Any) -> str:
         """Fetch margin-trading rows and return a JSON envelope string.
 

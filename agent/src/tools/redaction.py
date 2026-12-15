@@ -180,11 +180,12 @@ _BENIGN_TOKEN_FIELD_KEYS_FOLDED = frozenset(
 
 
 @lru_cache(maxsize=8)
-def _internal_roots_for_cwd(cwd: str) -> tuple[str, ...]:
+def _internal_roots_for_cwd(cwd: str, home: str) -> tuple[str, ...]:
     """Compute the internal root prefixes for one working directory.
 
     Args:
-        cwd: Working directory to include among the roots (the cache key).
+        cwd: Current working directory.
+        home: Current home directory, including a temporary Desk home.
 
     Returns:
         Root prefixes, longest first, in both separator spellings.
@@ -194,7 +195,7 @@ def _internal_roots_for_cwd(cwd: str) -> tuple[str, ...]:
     # so parents[2] == the agent/ dir. Anchor tracks layout, not hardcoded.
     agent_dir = Path(__file__).resolve().parents[2]
     cands = [
-        Path.home(),
+        Path(home),
         Path(cwd),
         agent_dir,
         agent_dir.parent,
@@ -216,17 +217,15 @@ def _internal_roots_for_cwd(cwd: str) -> tuple[str, ...]:
 def _internal_roots() -> list[str]:
     """Return the internal root prefixes to hide, longest first.
 
-    Memoized per working directory rather than globally: a set cached on first
-    call would capture the then-current ``Path.cwd()`` and silently stop
-    redacting after an ``os.chdir``, while recomputing unconditionally would
-    re-run ``sysconfig.get_paths()`` for every redacted string on a tool-result
-    hot path. Keying the cache on the live cwd keeps both properties.
+    Cache by working directory and home directory. Both can change between
+    runs in one process. This keeps the anchors current while avoiding
+    repeated sysconfig lookups on the tool-result path.
 
     Returns:
         Root prefixes sorted longest-first, so a nested root is replaced before
         its parent.
     """
-    return list(_internal_roots_for_cwd(str(Path.cwd())))
+    return list(_internal_roots_for_cwd(str(Path.cwd()), str(Path.home())))
 
 
 def redact_internal_paths(text: object) -> str:
@@ -320,6 +319,8 @@ def is_sensitive_arg(
     """
     normalized = name.strip().lower()
     folded = _fold_key(name)
+    if sink == RESULT_SINK and folded == "tokensused":
+        return not (type(value) is int and value >= 0)
     if folded in _BENIGN_TOKEN_FIELD_KEYS_FOLDED:
         if folded == "clobtokenid":
             return not (
@@ -649,7 +650,7 @@ def redact_text(text: object) -> str:
     return _TEXT_TOKEN_PATTERN.sub(_REDACTED, s)
 
 
-def redact_tool_result(result: object) -> str:
+def redact_tool_result(result: object, *, preserve_format: bool = False) -> str:
     """Redact one tool result for trace persistence and event previews.
 
     The single choke point for a tool-result string: callers redact once and
@@ -668,6 +669,9 @@ def redact_tool_result(result: object) -> str:
         result: Raw tool result (string, or any object coerced via
             :func:`str`). ``None`` becomes the empty string.
 
+        preserve_format: Retain the exact spelling of an already-safe delivered
+            result for thread replay. Duplicate JSON keys require re-encoding.
+
     Returns:
         The redacted result as a string. JSON input comes back re-serialized
         with ``ensure_ascii=False`` and default separators, so preview
@@ -679,8 +683,19 @@ def redact_tool_result(result: object) -> str:
     text = result if isinstance(result, str) else str(result)
     if not text:
         return text
+    duplicate_keys = False
+
+    def object_from_pairs(pairs):
+        nonlocal duplicate_keys
+        obj = dict(pairs)
+        duplicate_keys |= len(obj) != len(pairs)
+        return obj
+
     try:
-        payload = json.loads(text)
+        payload = json.loads(text, object_pairs_hook=object_from_pairs if preserve_format else None)
     except (TypeError, ValueError):
         return redact_text(text)
-    return json.dumps(redact_payload(payload, sink=RESULT_SINK), ensure_ascii=False)
+    safe = redact_payload(payload, sink=RESULT_SINK)
+    if preserve_format and not duplicate_keys and safe == payload:
+        return text
+    return json.dumps(safe, ensure_ascii=False)

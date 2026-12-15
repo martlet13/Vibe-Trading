@@ -200,6 +200,7 @@ class OrderFlowTool(BaseTool):
     """Crypto order book and taker-tape analytics: walls, delta, CVD, footprint, profile."""
 
     name = "orderflow"
+    catalog_summary = "Crypto order flow from Bybit or Binance: book walls and imbalance, delta, CVD, footprint, volume profile."
     repeatable = True
     is_readonly = True
     description = (

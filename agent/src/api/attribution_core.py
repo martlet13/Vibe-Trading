@@ -172,20 +172,23 @@ def _attribution_load_json(path: Path) -> Optional[Dict[str, Any]]:
 
 def _attribution_load_equity(
     run_dir: Path,
-) -> Tuple[Optional[List[str]], Optional[List[float]], Optional[List[float]], str]:
+) -> Tuple[
+    Optional[List[str]], Optional[List[float]], Optional[List[float]], str, float
+]:
     """Load dates, portfolio returns, and benchmark equity from ``equity.csv``.
 
     Args:
         run_dir: Root directory of the run.
 
     Returns:
-        ``(dates, portfolio_returns, benchmark_equity, benchmark_state)`` where
-        ``benchmark_state`` is ``"ok"``, ``"missing"``, or ``"non_finite"``.
-        Dates and returns are ``None`` when equity.csv itself is unreadable.
+        Dates, portfolio returns, benchmark equity, benchmark state, and the
+        opening benchmark return (zero when not recorded).
+        The state is ``"ok"``, ``"missing"``, or ``"non_finite"``. Dates and
+        portfolio returns are ``None`` when the file itself is unreadable.
     """
     fieldnames, rows = _attribution_read_csv(run_dir / "artifacts" / "equity.csv")
     if fieldnames is None or not rows or "ret" not in fieldnames or "timestamp" not in fieldnames:
-        return None, None, None, "missing"
+        return None, None, None, "missing", 0.0
 
     dates: List[str] = []
     portfolio_returns: List[float] = []
@@ -209,24 +212,30 @@ def _attribution_load_equity(
                 benchmark_equity.append(float("nan"))
 
     if not any(math.isfinite(value) for value in portfolio_returns):
-        return None, None, None, "missing"
+        return None, None, None, "missing", 0.0
 
+    days = _attribution_iso_dates(dates)
     if not has_benchmark_column or benchmark_all_blank:
-        return _attribution_iso_dates(dates), portfolio_returns, None, "missing"
+        return days, portfolio_returns, None, "missing", 0.0
     if any(math.isnan(value) for value in benchmark_equity):
-        return _attribution_iso_dates(dates), portfolio_returns, None, "non_finite"
-    return _attribution_iso_dates(dates), portfolio_returns, benchmark_equity, "ok"
+        return days, portfolio_returns, None, "non_finite", 0.0
+
+    # The first equity mark is already after the opening bar. The engine
+    # records active_ret = ret - benchmark return on that same bar.
+    active = _attribution_finite_float(rows[0].get("active_ret"))
+    opening_return = portfolio_returns[0] - active if active is not None else 0.0
+    if not math.isfinite(opening_return):
+        opening_return = 0.0
+    return days, portfolio_returns, benchmark_equity, "ok", opening_return
 
 
-def _attribution_benchmark_returns_from_equity(benchmark_equity: List[float]) -> Optional[List[float]]:
-    """Convert a benchmark equity curve into daily returns.
-
-    The first bar's return is defined as 0.0 (the curve's first value is the
-    first observation, matching the ``pct_change().fillna(0)`` convention).
-    """
+def _attribution_benchmark_returns_from_equity(
+    benchmark_equity: List[float], opening_return: float
+) -> Optional[List[float]]:
+    """Use the saved opening return, then consecutive visible equity marks."""
     if len(benchmark_equity) < 2:
         return None
-    returns = [0.0]
+    returns = [opening_return]
     for previous, current in zip(benchmark_equity[:-1], benchmark_equity[1:]):
         if previous <= 0.0:
             return None
@@ -580,6 +589,8 @@ def _attribution_brinson_section(
     benchmark_equity_state: str,
     benchmark_equity: Optional[List[float]],
     notes: List[str],
+    *,
+    opening_return: float,
 ) -> Optional[Dict[str, Any]]:
     """Build the Brinson-Fachler section in symbol, asset_class, or fallback mode.
 
@@ -591,6 +602,8 @@ def _attribution_brinson_section(
         benchmark_equity_state: ``"ok"``, ``"missing"``, or ``"non_finite"``.
         benchmark_equity: Finite benchmark equity values when state is ``"ok"``.
         notes: Note accumulator; skip reasons are appended here.
+        opening_return: The benchmark's return over the first bar, before its
+            first saved equity mark (zero when the run did not record it).
 
     Returns:
         The Brinson section dict, or ``None`` with an explanatory note.
@@ -607,6 +620,7 @@ def _attribution_brinson_section(
     return _attribution_brinson_asset_class_mode(
         run_dir, benchmark_ticker, weights, portfolio_returns,
         benchmark_equity_state, benchmark_equity, notes,
+        opening_return=opening_return,
     )
 
 
@@ -661,13 +675,29 @@ def _attribution_brinson_asset_class_mode(
     benchmark_equity_state: str,
     benchmark_equity: Optional[List[float]],
     notes: List[str],
+    *,
+    opening_return: float,
 ) -> Optional[Dict[str, Any]]:
     """Asset-class Brinson against an explicit benchmark.
 
     Symbols are grouped by asset class; the benchmark is 100% in the benchmark
-    ticker's own class, whose return is the cumulative ``benchmark_equity``
-    return. Degrades to an invested/cash decomposition when class returns
-    cannot be resolved.
+    ticker's own class, whose return is the opening-bar return compounded with
+    the cumulative ``benchmark_equity`` return. Degrades to an invested/cash
+    decomposition when class returns cannot be resolved.
+
+    Args:
+        run_dir: Root directory of the run.
+        benchmark_ticker: Explicit benchmark ticker.
+        weights: Position weights by symbol.
+        portfolio_returns: Portfolio per-bar returns from ``equity.csv``.
+        benchmark_equity_state: ``"ok"``, ``"missing"``, or ``"non_finite"``.
+        benchmark_equity: Finite benchmark equity values when state is ``"ok"``.
+        notes: Note accumulator; skip reasons are appended here.
+        opening_return: The benchmark's return over the first bar, before its
+            first saved equity mark (zero when the run did not record it).
+
+    Returns:
+        The Brinson section dict, or ``None`` with an explanatory note.
     """
     from backtest.engines._market_hooks import _detect_market
 
@@ -680,18 +710,28 @@ def _attribution_brinson_asset_class_mode(
     if benchmark_equity[0] <= 0.0:
         notes.append("brinson attribution skipped: benchmark_equity starts at a non-positive value")
         return None
-    benchmark_cumulative = benchmark_equity[-1] / benchmark_equity[0] - 1.0
+    # The first saved mark is already at the first bar's close; the runner's
+    # benchmark return starts at that bar's open (#2547), as the factor
+    # section's series does.
+    benchmark_cumulative = (1.0 + opening_return) * (
+        benchmark_equity[-1] / benchmark_equity[0]
+    ) - 1.0
     benchmark_class = str(_detect_market(benchmark_ticker))
 
     class_weights: Dict[str, float] = {}
     class_return_sums: Dict[str, float] = {}
+    # A class with any unpriced member has no measurable return: summing only
+    # the priced members over the full class weight reads the rest as 0%.
+    unresolved_classes: set[str] = set()
     for symbol, weight in weights.items():
         if weight == 0.0:
             continue
         asset_class = str(_detect_market(symbol))
         class_weights[asset_class] = class_weights.get(asset_class, 0.0) + weight
         symbol_return = _attribution_symbol_cumulative_return(run_dir, symbol)
-        if symbol_return is not None:
+        if symbol_return is None:
+            unresolved_classes.add(asset_class)
+        else:
             class_return_sums[asset_class] = class_return_sums.get(asset_class, 0.0) + weight * symbol_return
 
     portfolio_weights: Dict[str, float] = {}
@@ -700,7 +740,11 @@ def _attribution_brinson_asset_class_mode(
     for asset_class, class_weight in class_weights.items():
         # A class whose long/short weights net to zero (market-neutral pair
         # inside one class) would divide by zero below; degrade instead.
-        if asset_class not in class_return_sums or abs(class_weight) <= _ATTRIBUTION_CLASS_WEIGHT_FLOOR:
+        if (
+            asset_class in unresolved_classes
+            or asset_class not in class_return_sums
+            or abs(class_weight) <= _ATTRIBUTION_CLASS_WEIGHT_FLOOR
+        ):
             degraded = True
             break
         portfolio_weights[asset_class] = class_weight
@@ -737,7 +781,24 @@ def _attribution_brinson_invested_cash_mode(
     portfolio_returns: List[float],
     notes: List[str],
 ) -> Optional[Dict[str, Any]]:
-    """Invested/cash fallback Brinson when class-level returns are unavailable."""
+    """Invested/cash fallback Brinson when class-level returns are unavailable.
+
+    The saved account return is already weighted by exposure. With cash
+    earning zero, the invested sleeve's return is that account return over
+    the gross invested weight, so the sleeve weighted back reproduces the
+    account (#2549). The weight is the positions snapshot, not a time
+    average, which is why the sleeve figure is labelled an approximation.
+
+    Args:
+        benchmark_class: Asset class of the benchmark ticker.
+        benchmark_cumulative: The benchmark's cumulative return.
+        weights: Position weights by symbol.
+        portfolio_returns: Portfolio per-bar returns from ``equity.csv``.
+        notes: Note accumulator; skip reasons are appended here.
+
+    Returns:
+        The Brinson section dict, or ``None`` with an explanatory note.
+    """
     invested_weight = math.fsum(abs(weight) for weight in weights.values())
     if invested_weight < _ATTRIBUTION_MIN_INVESTED_WEIGHT:
         notes.append("brinson attribution skipped: all position weights are zero")
@@ -746,9 +807,13 @@ def _attribution_brinson_invested_cash_mode(
     for value in portfolio_returns:
         if math.isfinite(value):
             portfolio_wealth *= 1.0 + value
-    invested_return = portfolio_wealth - 1.0
+    invested_return = (portfolio_wealth - 1.0) / invested_weight
 
-    notes.append("brinson attribution degraded to invested/cash decomposition")
+    notes.append(
+        "brinson attribution degraded to invested/cash decomposition; the invested "
+        "return is approximated as the account return over gross invested weight, "
+        "with cash earning zero"
+    )
     return _attribution_run_brinson(
         "invested_cash",
         {"invested": invested_weight, "Cash": 1.0 - invested_weight},
@@ -810,9 +875,17 @@ def _build_attribution_payload(run_dir: Path) -> Dict[str, Any]:
         artifacts_usable = False
 
     if artifacts_usable:
-        dates, portfolio_returns, benchmark_equity, benchmark_state = _attribution_load_equity(run_dir)
+        dates, portfolio_returns, benchmark_equity, benchmark_state, opening_return = (
+            _attribution_load_equity(run_dir)
+        )
     else:
-        dates, portfolio_returns, benchmark_equity, benchmark_state = None, None, None, "missing"
+        dates, portfolio_returns, benchmark_equity, benchmark_state, opening_return = (
+            None,
+            None,
+            None,
+            "missing",
+            0.0,
+        )
 
     if dates is None or portfolio_returns is None:
         notes.append("attribution skipped: equity.csv is missing or unreadable")
@@ -840,7 +913,9 @@ def _build_attribution_payload(run_dir: Path) -> Dict[str, Any]:
 
     benchmark_returns: Optional[List[float]] = None
     if benchmark_state == "ok" and benchmark_equity is not None:
-        benchmark_returns = _attribution_benchmark_returns_from_equity(benchmark_equity)
+        benchmark_returns = _attribution_benchmark_returns_from_equity(
+            benchmark_equity, opening_return
+        )
     if benchmark_returns is None and benchmark_ticker is None:
         benchmark_returns = _attribution_equal_weight_returns(run_dir, codes, dates)
 
@@ -855,5 +930,6 @@ def _build_attribution_payload(run_dir: Path) -> Dict[str, Any]:
         benchmark_state,
         benchmark_equity,
         notes,
+        opening_return=opening_return,
     )
     return payload

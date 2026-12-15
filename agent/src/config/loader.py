@@ -173,7 +173,7 @@ def _resolve_swarm_agent_config_path(
        behaviour where the swarm runs strictly on local tools.
 
     Trust model: callers of swarm entry points (e.g. an external MCP client
-    invoking ``run_swarm``) cannot influence this path — config resolution is
+    invoking ``run_desk``) cannot influence this path — config resolution is
     a boot-time / operator-trusted action.
 
     Args:
@@ -205,15 +205,10 @@ def load_swarm_agent_config(
     *,
     runtime_root: Path | None = None,
 ) -> AgentConfig:
-    """Load the swarm-side AgentConfig using the M3 boot resolution order.
+    """Load operator-configured MCP servers for migrated workflows.
 
-    This is the helper boot wiring (``mcp_server.py``, ``api_server.py``, CLI
-    swarm runners, in-process ``swarm_tool``) calls before constructing
-    ``SwarmRuntime``. It returns an :class:`AgentConfig` (never ``None``) so
-    every caller can pass the result through to ``SwarmRuntime(agent_config=...)``
-    without conditional unwrapping. An empty config (``mcp_servers={}``) is
-    treated identically to ``agent_config=None`` by ``build_swarm_registry``,
-    so the swarm stays strictly local-tool-only when nothing is configured.
+    Desk requests only tools explicitly named in a role's allowlist and
+    applies the child tool policy before exposing a remote tool.
 
     Args:
         runtime_root: Override the directory the on-disk lookup uses. Defaults
@@ -311,6 +306,7 @@ def _resolve_override_transport(override: dict[str, Any]) -> str | None:
 def _default_mcp_server_payload(base: dict[str, Any]) -> dict[str, Any]:
     """Return a transport-neutral MCP server payload preserving non-transport defaults."""
     enabled_tools = base.get("enabled_tools")
+    readonly_tools = base.get("readonly_tools")
     return {
         "type": None,
         "command": "",
@@ -321,6 +317,7 @@ def _default_mcp_server_payload(base: dict[str, Any]) -> dict[str, Any]:
         "tool_timeout": base.get("tool_timeout", 30.0),
         "init_timeout": base.get("init_timeout"),
         "enabled_tools": list(enabled_tools) if isinstance(enabled_tools, list) else ["*"],
+        "readonly_tools": list(readonly_tools) if isinstance(readonly_tools, list) else [],
     }
 
 

@@ -1,11 +1,21 @@
-"""AgentLoop regressions for active research goal context."""
+"""AgentRuntime regressions for active research goal context."""
 
 from __future__ import annotations
+
+import json
+import threading
+
+from src.tools.path_utils import FileRoots
+
+
+from src.product.tool_policy import ToolPolicy
+from src.config.accessor import get_env_config
+
 
 from pathlib import Path
 from typing import Any, Callable
 
-from src.agent.loop import AgentLoop
+from src.agent.runtime import AgentRuntime
 from src.goal import GoalStore
 
 
@@ -33,8 +43,7 @@ class _CapturingLLM:
         timeout: int | None = None,
         idle_timeout_s: float | None = None,
         should_cancel: Callable[[], bool] | None = None,
-        on_waiting_chunk=None,
-    ) -> _AnswerResponse:
+        on_waiting_chunk=None, **_callbacks) -> _AnswerResponse:
         del tools, on_text_chunk, on_reasoning_chunk
         self.messages = messages
         self.calls.append([dict(item) for item in messages])
@@ -45,13 +54,13 @@ class _CapturingLLM:
         return _AnswerResponse(total_tokens=self.total_tokens)
 
 
-def _agent(llm: _CapturingLLM, run_dir: Path) -> AgentLoop:
-    from src.memory.persistent import PersistentMemory
+def _agent(llm: _CapturingLLM, run_dir: Path) -> AgentRuntime:
+    from src.memory.store import MemoryStore
     from src.tools import build_registry
 
-    pm = PersistentMemory()
-    agent = AgentLoop(
-        registry=build_registry(persistent_memory=pm, include_shell_tools=False),
+    pm = MemoryStore()
+    agent = AgentRuntime(
+        registry=build_registry(policy=ToolPolicy.from_config(get_env_config()), persistent_memory=pm, include_shell_tools=False),
         llm=llm,
         max_iterations=2,
         persistent_memory=pm,
@@ -110,6 +119,59 @@ def test_agent_loop_accounts_goal_token_and_turn_usage(tmp_path: Path, monkeypat
     assert updated.turns_used == 1
 
 
+def test_desk_usage_stays_out_of_the_originating_goal(tmp_path, monkeypatch):
+    from functools import partial
+    from time import monotonic, sleep
+
+    from src.desk import lead
+    from src.desk.lead_budget import DeskModel
+    from tests.desk.scripted_wire import ScriptedWire
+    from src.kernel.contracts import LLMResponse
+    from src.providers.settings import ModelOptions, ProviderConfig
+    from src.run_store.store import SwarmStore
+
+    monkeypatch.setattr("src.agent.tuning.GOAL_MAX_CONTINUATIONS", 0, raising=False)
+    monkeypatch.setenv("VIBE_TRADING_GOAL_DB_PATH", str(tmp_path / "goals.db"))
+    goals = GoalStore()
+    goal = goals.replace_goal(session_id="swarm-tool", objective="Evaluate momentum.", criteria=["Define thesis"])
+    agent = _agent(_CapturingLLM(total_tokens=17), tmp_path / "parent")
+    agent.run("Start research.", session_id="swarm-tool")
+
+    release = threading.Event()
+
+    class DeskLLM(ScriptedWire):
+        def _reply(self, *_args, **_kwargs):
+            assert release.wait(5)
+            return LLMResponse(
+                content="The scripted momentum review is available.",
+                usage_metadata={"input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
+            )
+
+    monkeypatch.setattr(lead, "resolve_config", lambda: ProviderConfig(
+        "openai", "scripted", "openai_compatible", "", ModelOptions(),
+    ))
+    monkeypatch.setattr(lead, "DeskModel", partial(DeskModel, provider=DeskLLM))
+    monkeypatch.setattr(lead, "swarm_runs_root", lambda: tmp_path / "swarms")
+    tool = agent.registry.get("run_desk")
+    try:
+        payload = json.loads(tool.execute(prompt="Evaluate momentum.", preset_name="risk_committee"))
+        assert payload["status"] == "pending", payload
+        assert goals.get_goal(goal.goal_id).tokens_used == 17
+    finally:
+        release.set()
+    store = SwarmStore(tmp_path / "swarms")
+    deadline = monotonic() + 6
+    while monotonic() < deadline and not any(
+        event.type == "desk.finished" for event in store.read_events(payload["run_id"])
+    ):
+        sleep(0.01)
+    run = lead.read_desk_run(payload["run_id"])
+    assert run.usage["total_tokens"] == 12
+    assert goals.get_goal(goal.goal_id).tokens_used == 17
+    usage = json.loads((tmp_path / "parent" / "llm_usage.json").read_text())
+    assert usage["totals"]["total_tokens"] == 17
+
+
 def test_agent_loop_continues_active_incomplete_goal(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr("src.agent.tuning.GOAL_MAX_CONTINUATIONS", 1, raising=False)
     monkeypatch.setenv("VIBE_TRADING_GOAL_DB_PATH", str(tmp_path / "goals.db"))
@@ -148,6 +210,7 @@ def test_agent_loop_continues_active_covered_goal_to_force_audit(tmp_path: Path,
     )
     criterion = store.list_criteria(goal.goal_id)[0]
     store.append_evidence(
+        roots=FileRoots.from_config(get_env_config().api),
         session_id="session-1",
         goal_id=goal.goal_id,
         expected_goal_id=goal.goal_id,

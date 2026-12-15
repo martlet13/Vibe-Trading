@@ -68,6 +68,11 @@ except Exception:  # pragma: no cover — rich is a project dep, fallback only
 from src.factors.compare_runner import SORT_KEYS as _COMPARE_SORT_KEYS, compare_alphas
 from src.factors.registry import Registry, RegistryError
 from src.factors.research_contract import RESEARCH_MODES, RESEARCH_STAGES
+from src.factors.universes.registry import (
+    DEFAULT_BENCH_UNIVERSE,
+    metadata_aliases,
+    panel_universe_keys,
+)
 
 
 # Resolve repo root once: this file lives at
@@ -77,24 +82,16 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _load_cli_env() -> None:
-    """Load dotenv values before a CLI path reads configuration.
-
-    The ``alpha`` dispatch path skips ``cli._legacy._ensure_cli_env``, so
-    ``alpha bench`` / ``alpha compare`` must load ``~/.vibe-trading/.env``
-    themselves before reading credentials.
-    """
+    'Load dotenv values before a CLI path reads configuration.\n\n    The ``alpha`` dispatch path skips ``cli.commands.execution._ensure_cli_env``, so\n    ``alpha bench`` / ``alpha compare`` must load ``~/.vibe-trading/.env``\n    themselves before reading credentials.\n    '
     try:
-        from src.providers.llm import _ensure_dotenv
+        from src.providers.settings import _ensure_dotenv
 
         _ensure_dotenv()
     except Exception:
         pass
 
-# Benchmarkable data universes: every name here must have a panel loader in
-# ``src.tools.alpha_bench_tool._UNIVERSE_TAG``. There is no KRX (or NSE/BSE)
-# panel yet, so Korea/India are deliberately absent — ``alpha bench`` would
-# fail at universe load, not produce a Korean benchmark.
-_UNIVERSE_CHOICES = ["csi300", "sp500", "btc-usdt"]
+# Cross-sectional benchmark universes with a panel loader.
+_UNIVERSE_CHOICES = panel_universe_keys()
 
 # Per-row fields that only ``bench_runner_strict`` produces. They are the
 # statistics ``categorise_strict`` actually gates on, so a strict run that
@@ -118,12 +115,9 @@ _LIST_UNIVERSE_CHOICES = [
 ]
 # Benchmark universe -> the metadata universe its panel represents, so
 # ``alpha list --universe csi300`` keeps working (it used to filter on a name no
-# alpha carries and silently listed nothing). Mirrors the REST alias map.
-_LIST_UNIVERSE_ALIASES = {
-    "csi300": "equity_cn",
-    "sp500": "equity_us",
-    "btc-usdt": "crypto",
-}
+# alpha carries and silently listed nothing). The REST alias map reads the
+# same registry.
+_LIST_UNIVERSE_ALIASES = metadata_aliases()
 
 
 def _print(msg: str) -> None:
@@ -189,7 +183,7 @@ def cmd_alpha_list(args: argparse.Namespace) -> int:
     """``vibe-trading alpha list [--zoo X] [--theme Y] [--universe Z]``.
 
     Supports ``--limit N`` (default 50) and ``--json`` for machine-readable
-    output. ``--include-load-errors`` (alias: ``--show-failed``) appends a
+    output. ``--include-load-errors`` appends a
     registry health block.
     """
     try:
@@ -223,7 +217,7 @@ def cmd_alpha_list(args: argparse.Namespace) -> int:
                     }
                 )
             print(json.dumps(records, indent=2, default=str))
-            if _include_load_errors(args):
+            if getattr(args, "include_load_errors", False):
                 _print_load_errors(reg)
             return 0
 
@@ -263,7 +257,7 @@ def cmd_alpha_list(args: argparse.Namespace) -> int:
             if truncated:
                 print(f"[showing {len(ids)} of {total}]")
 
-        if _include_load_errors(args):
+        if getattr(args, "include_load_errors", False):
             _print_load_errors(reg)
 
         if ids:
@@ -272,16 +266,12 @@ def cmd_alpha_list(args: argparse.Namespace) -> int:
             _hint(
                 f"Next: vibe-trading alpha show {example_id}  |  "
                 f"Bench a zoo: vibe-trading alpha bench --zoo {example_zoo} "
-                f"--universe csi300 --period 2020-2025"
+                f"--universe {DEFAULT_BENCH_UNIVERSE} --period 2020-2025"
             )
         return 0
     except Exception as exc:  # noqa: BLE001
         return _handle_exception(args, "alpha list failed", exc)
 
-
-def _include_load_errors(args: argparse.Namespace) -> bool:
-    """Honour both the new flag name and the deprecated alias."""
-    return bool(getattr(args, "include_load_errors", False) or getattr(args, "show_failed", False))
 
 
 def _print_load_errors(reg: Registry) -> None:
@@ -357,7 +347,7 @@ def cmd_alpha_show(args: argparse.Namespace) -> int:
         if brief:
             _hint(
                 f"Next: vibe-trading alpha bench --zoo {alpha.zoo} "
-                f"--universe csi300 --period 2020-2025 --top 20"
+                f"--universe {DEFAULT_BENCH_UNIVERSE} --period 2020-2025 --top 20"
             )
             return 0
 
@@ -402,7 +392,7 @@ def cmd_alpha_show(args: argparse.Namespace) -> int:
 
         _hint(
             f"Next: vibe-trading alpha bench --zoo {alpha.zoo} "
-            f"--universe csi300 --period 2020-2025 --top 20"
+            f"--universe {DEFAULT_BENCH_UNIVERSE} --period 2020-2025 --top 20"
         )
         return 0
     except Exception as exc:  # noqa: BLE001
@@ -626,6 +616,18 @@ def cmd_alpha_bench(args: argparse.Namespace) -> int:
 
         # --- 1. Decide which zoo to run (handle no-args footgun) ----------- #
         zoo = args.zoo
+        if getattr(args, "costs", None) is not None:
+            from src.factors.cost_replay import CostScenario
+
+            if not zoo:
+                _err("Choose one --zoo for a cost replay of its highest-IR alpha.")
+                return 2
+            try:
+                scenario = CostScenario.model_validate_json(args.costs)
+            except ValueError as exc:
+                _err(f"Invalid --costs JSON: {exc}")
+                return 2
+            run_bench = functools.partial(run_bench, costs=scenario.model_dump())
         if zoo is None:
             reg = Registry()
             n_total = len(reg.list())
@@ -1068,13 +1070,6 @@ def add_subparser(subparsers: Any) -> argparse.ArgumentParser:
         action="store_true",
         help="Also print load errors from registry.health()",
     )
-    p_list.add_argument(
-        "--show-failed",
-        dest="show_failed",
-        action="store_true",
-        help="(deprecated) alias for --include-load-errors",
-    )
-
     p_show = alpha_sub.add_parser("show", help="Show alpha metadata and source code")
     p_show.add_argument("alpha_id", help="Alpha id, e.g. alpha101_001")
     p_show.add_argument(
@@ -1087,14 +1082,18 @@ def add_subparser(subparsers: Any) -> argparse.ArgumentParser:
     p_bench.add_argument("--zoo", default=None, help="Zoo to benchmark (required unless --yes is passed)")
     p_bench.add_argument(
         "--universe",
-        default="csi300",
+        default=DEFAULT_BENCH_UNIVERSE,
         choices=_UNIVERSE_CHOICES,
-        help=f"Universe (default: csi300; one of {', '.join(_UNIVERSE_CHOICES)})",
+        help=f"Universe (NIFTY 100: nifty100; default: {DEFAULT_BENCH_UNIVERSE}; one of {', '.join(_UNIVERSE_CHOICES)})",
     )
     p_bench.add_argument(
         "--period",
         default="2020-2025",
         help="Period spec: YYYY-YYYY or YYYY-MM-DD/YYYY-MM-DD (e.g. 2020-2025)",
+    )
+    p_bench.add_argument(
+        "--costs", metavar="JSON",
+        help='Daily cost replay of the IR leader in --zoo, e.g. {"capital":100000,"borrow_rate":0.03}',
     )
     p_bench.add_argument("--top", type=int, default=20, help="Top-N alphas to keep (default: 20)")
     p_bench.add_argument(
@@ -1165,9 +1164,9 @@ def add_subparser(subparsers: Any) -> argparse.ArgumentParser:
     )
     p_compare.add_argument(
         "--universe",
-        default="csi300",
+        default=DEFAULT_BENCH_UNIVERSE,
         choices=_UNIVERSE_CHOICES,
-        help=f"Universe (default: csi300; one of {', '.join(_UNIVERSE_CHOICES)})",
+        help=f"Universe (NIFTY 100: nifty100; default: {DEFAULT_BENCH_UNIVERSE}; one of {', '.join(_UNIVERSE_CHOICES)})",
     )
     p_compare.add_argument(
         "--period",

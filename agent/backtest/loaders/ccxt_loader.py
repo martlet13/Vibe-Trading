@@ -10,16 +10,17 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import re
 import time
 from typing import Dict, List, Optional
 
 import pandas as pd
 
+from backtest.loaders._proxy import proxy_config as _ccxt_proxy_config
 from backtest.loaders.base import (
     cached_loader_fetch,
     check_budget,
+    label_intraday_bars,
     positive_env_float,
     positive_env_int,
     retry_with_budget,
@@ -84,28 +85,6 @@ def _parse_ccxt_symbol(code: str) -> tuple[str, str]:
             )
         return f"{match.group(1)}/USDT:USDT", "swap"
     return normalized.replace("-", "/"), "spot"
-
-
-def _first_proxy_env(*names: str) -> str:
-    for name in names:
-        value = os.getenv(name, "").strip()  # noqa: env-gate — system proxy vars
-        if value:
-            return value
-    return ""
-
-
-def _ccxt_proxy_config() -> dict[str, str]:
-    """Build CCXT proxy settings from conventional proxy environment variables."""
-    all_proxy = _first_proxy_env("ALL_PROXY", "all_proxy")
-    http_proxy = _first_proxy_env("HTTP_PROXY", "http_proxy") or all_proxy
-    https_proxy = _first_proxy_env("HTTPS_PROXY", "https_proxy") or all_proxy or http_proxy
-
-    proxies: dict[str, str] = {}
-    if http_proxy:
-        proxies["http"] = http_proxy
-    if https_proxy:
-        proxies["https"] = https_proxy
-    return proxies
 
 
 _BRACKET_SCHEMA_VERSION = 1
@@ -295,12 +274,26 @@ class DataLoader:
                 ccxt_symbol, instrument_type = _parse_ccxt_symbol(code)
                 exchange = get_exchange(instrument_type)
                 artifact = (bracket_artifacts or {}).get(code)
+                brackets = None
+                if instrument_type == "swap":
+                    if require_brackets and artifact is None:
+                        raise ValueError(
+                            f"strict margin-risk fetch for {ccxt_symbol} requires a "
+                            "maintenance-bracket artifact, but none was supplied. This loader "
+                            "does not fetch authenticated brackets live: "
+                            "binanceusdm.fetch_leverage_tiers requires a Binance API key "
+                            "this backtest path does not carry. Pass a validated artifact via "
+                            "DataLoader.fetch(bracket_artifacts={code: artifact})."
+                        )
+                    if artifact is not None:
+                        brackets = _validate_bracket_artifact(
+                            artifact, expected_symbol=ccxt_symbol
+                        )
 
                 def fetch_frame():
                     if instrument_type == "swap":
                         return self._fetch_perpetual(
                             exchange, ccxt_symbol, timeframe, since_ms, end_ms,
-                            bracket_artifact=artifact, require_brackets=require_brackets,
                         )
                     return self._fetch_one(
                         exchange, ccxt_symbol, timeframe, since_ms, end_ms
@@ -315,7 +308,21 @@ class DataLoader:
                     fields=None,
                     fetch=fetch_frame,
                 )
+                df = label_intraday_bars(
+                    df, source=self.name, code=code, interval=interval,
+                    start_date=start_date, end_date=end_date,
+                )
                 if df is not None and not df.empty:
+                    if instrument_type == "swap":
+                        # Old cache entries may contain a previous caller's brackets.
+                        df = df.drop(
+                            columns=["maintenance_brackets", "maintenance_bracket_version"],
+                            errors="ignore",
+                        )
+                        if brackets is not None:
+                            records, version = brackets
+                            df["maintenance_brackets"] = json.dumps(records)
+                            df["maintenance_bracket_version"] = version
                     result[code] = df
             except Exception as exc:
                 if instrument_type == "swap" or code.strip().upper().endswith("-PERP"):
@@ -326,24 +333,8 @@ class DataLoader:
     @classmethod
     def _fetch_perpetual(
         cls, exchange, symbol: str, timeframe: str, since_ms: int, end_ms: int,
-        *, bracket_artifact: dict | None = None, require_brackets: bool = False,
     ) -> pd.DataFrame:
-        """Fetch aligned trade-price and mark-price candles for one USD-M swap.
-
-        Maintenance brackets are never fetched live (see
-        ``_validate_bracket_artifact``): they're attached only when the caller
-        supplies a validated artifact. A strict caller (``require_brackets``)
-        fails closed before any network call when no artifact is supplied.
-        """
-        if require_brackets and bracket_artifact is None:
-            raise ValueError(
-                f"strict margin-risk fetch for {symbol} requires a maintenance-bracket "
-                "artifact, but none was supplied. This loader does not perform a live "
-                "authenticated bracket fetch (binanceusdm.fetch_leverage_tiers requires "
-                "a Binance API key this backtest path does not carry) — pass a validated "
-                "artifact via DataLoader.fetch(bracket_artifacts={code: artifact})."
-            )
-
+        """Fetch aligned trade-price, mark-price and funding data for one USD-M swap."""
         trade = cls._fetch_one(exchange, symbol, timeframe, since_ms, end_ms)
         mark = cls._fetch_one(
             exchange,
@@ -379,12 +370,6 @@ class DataLoader:
             result.loc[aligned, "funding_rate"] = funding.loc[aligned, "funding_rate"]
             result.loc[aligned, "funding_settlement_time"] = aligned
 
-        if bracket_artifact is not None:
-            brackets, version = _validate_bracket_artifact(
-                bracket_artifact, expected_symbol=symbol
-            )
-            result["maintenance_brackets"] = json.dumps(brackets)
-            result["maintenance_bracket_version"] = version
         return result
 
     @staticmethod

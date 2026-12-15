@@ -6,6 +6,9 @@ import ipaddress
 from types import SimpleNamespace
 
 import pytest
+
+from src.config.accessor import get_env_config
+from src.product.tool_policy import ToolPolicy
 from fastapi.testclient import TestClient
 
 import api_server
@@ -78,7 +81,7 @@ def test_local_dev_write_allowed_when_key_unset() -> None:
 def test_remote_capability_inventory_requires_api_key_when_key_unset() -> None:
     client = _remote_client()
 
-    for path in ("/skills", "/swarm/presets", "/openapi.json"):
+    for path in ("/skills", "/api/desk/presets", "/openapi.json"):
         assert client.get(path).status_code == 403, path
 
 
@@ -146,9 +149,9 @@ def test_configured_api_key_required_for_sensitive_reads(
         "/runs",
         "/sessions",
         "/sessions/abcdef012345/goal",
-        "/swarm/runs",
+        "/api/desk/runs",
         "/skills",
-        "/swarm/presets",
+        "/api/desk/presets",
         "/openapi.json",
     ]:
         response = client.get(path)
@@ -162,7 +165,7 @@ def test_configured_api_key_accepts_bearer_for_sensitive_reads(
     monkeypatch.setattr(api_server, "_API_KEY", "secret")
 
     client = _remote_client()
-    for path in ("/runs", "/skills", "/swarm/presets", "/openapi.json"):
+    for path in ("/runs", "/skills", "/api/desk/presets", "/openapi.json"):
         response = client.get(path, headers={"Authorization": "Bearer secret"})
         assert response.status_code == 200, path
 
@@ -567,13 +570,13 @@ def test_session_event_stream_accepts_single_use_ticket_for_browser_eventsource(
 def test_shell_tools_disabled_for_loopback_api_request_by_default() -> None:
     request = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
 
-    assert not api_server._shell_tools_enabled_for_request(request)
+    assert not api_server._shell_tools_enabled_for_request(request, policy=ToolPolicy.from_config(get_env_config()))
 
 
 def test_shell_tools_disabled_for_remote_api_request_by_default() -> None:
     request = SimpleNamespace(client=SimpleNamespace(host="203.0.113.10"))
 
-    assert not api_server._shell_tools_enabled_for_request(request)
+    assert not api_server._shell_tools_enabled_for_request(request, policy=ToolPolicy.from_config(get_env_config()))
 
 
 def test_shell_tools_api_request_accepts_explicit_opt_in(
@@ -582,31 +585,21 @@ def test_shell_tools_api_request_accepts_explicit_opt_in(
     request = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
     monkeypatch.setenv("VIBE_TRADING_ENABLE_SHELL_TOOLS", "1")
 
-    assert api_server._shell_tools_enabled_for_request(request)
+    assert api_server._shell_tools_enabled_for_request(request, policy=ToolPolicy.from_config(get_env_config()))
 
 
 def test_dns_rebound_swarm_run_does_not_enable_shell_tools_by_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    captured: dict[str, object] = {}
+    def unexpected_launch(*args, **kwargs):
+        pytest.fail("Rejected request reached Desk launch")
 
-    class FakeRuntime:
-        def start_run(self, preset_name: str, user_vars: dict, include_shell_tools: bool = False):
-            captured["preset_name"] = preset_name
-            captured["user_vars"] = user_vars
-            captured["include_shell_tools"] = include_shell_tools
-            return SimpleNamespace(
-                id="swarm-test-no-shell",
-                status=SimpleNamespace(value="running"),
-                preset_name=preset_name,
-            )
-
-    monkeypatch.setattr(api_server, "_get_swarm_runtime", lambda: FakeRuntime())
+    monkeypatch.setattr("src.api.desk_routes.launch_from_payload", unexpected_launch)
     monkeypatch.setenv("API_AUTH_KEY", "secret")
     monkeypatch.setattr(api_server, "_API_KEY", "secret")
 
     response = _local_client().post(
-        "/swarm/runs",
+        "/api/desk/runs",
         headers={
             "Host": "attacker.example:8899",
             "Origin": "http://attacker.example:8899",
@@ -618,10 +611,9 @@ def test_dns_rebound_swarm_run_does_not_enable_shell_tools_by_default(
     )
 
     # The rebound-host middleware (#242) rejects the attacker-controlled Host
-    # before /swarm/runs runs, so the request never reaches the point where shell
-    # tools would be granted — the swarm runtime is never invoked.
+    # before /api/desk/runs runs, so the request never reaches the point where shell
+    # tools would be granted — the Desk launcher is never invoked.
     assert response.status_code == 403
-    assert "include_shell_tools" not in captured
 
 
 def test_dns_rebound_session_message_does_not_enable_shell_tools_by_default(
@@ -839,10 +831,9 @@ def test_swarm_run_endpoints_reject_traversal_run_id() -> None:
     client = _local_client()
 
     for method, path in (
-        ("get", "/swarm/runs/foo.bar"),
-        ("get", "/swarm/runs/foo.bar/events"),
-        ("post", "/swarm/runs/foo.bar/cancel"),
-        ("post", "/swarm/runs/foo.bar/retry"),
+        ("get", "/api/desk/runs/foo.bar"),
+        ("get", "/api/desk/runs/foo.bar/events"),
+        ("post", "/api/desk/runs/foo.bar/cancel"),
     ):
         response = getattr(client, method)(path)
         assert response.status_code == 400, f"{method.upper()} {path} should be rejected"

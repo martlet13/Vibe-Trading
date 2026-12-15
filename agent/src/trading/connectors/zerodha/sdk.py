@@ -27,6 +27,7 @@ structurally refused (paper profile only).
 
 from __future__ import annotations
 
+from src.trading.connectors._shared import broker_float as _num
 import json
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
@@ -35,6 +36,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from src.config.paths import get_runtime_root
+from src.trading.connectors._shared import SIMULATED_ORDER_PREFIX, cancel_simulated_order, save_private_config
 
 CONFIG_FILENAME = "zerodha.json"
 
@@ -48,10 +50,6 @@ KITE_HIST_BASE = "https://api.kite.trade"
 
 #: India Standard Time (Kite timestamps are IST).
 _IST = timezone(timedelta(hours=5, minutes=30))
-
-#: Prefix of every order id the local paper simulator issues. ``cancel_order``
-#: refuses any other id, because only these orders exist in the simulation.
-_PAPER_ORDER_PREFIX = "PAPER-"
 
 _PAPER_ONLY_ERROR = (
     "Zerodha connector is paper-only: Kite exposes no runtime paper/live "
@@ -162,17 +160,7 @@ def load_config() -> ZerodhaConfig:
 
 
 def save_config(config: ZerodhaConfig) -> Path:
-    path = config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(asdict(config), indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    try:
-        path.chmod(0o600)
-    except OSError:
-        pass
-    return path
+    return save_private_config(config_path(), config)
 
 
 def build_config(
@@ -434,16 +422,6 @@ def get_quote(
     }
 
 
-def _num(value: Any, default: float = 0.0) -> float:
-    """Coerce a Kite API field to float, tolerating None/empty strings."""
-    if value is None or value == "":
-        return default
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
-
-
 def _as_list(value: Any) -> list[Any]:
     if value is None:
         return []
@@ -603,7 +581,7 @@ def place_order(
 
     return {
         "status": "ok",
-        "order_id": f"{_PAPER_ORDER_PREFIX}{clean_symbol}-{buy_or_sell}-{qty}",
+        "order_id": f"{SIMULATED_ORDER_PREFIX}{clean_symbol}-{buy_or_sell}-{qty}",
         "symbol": clean_symbol,
         "side": side_token.lower(),
         "profile": cfg.profile,
@@ -634,26 +612,4 @@ def cancel_order(
     if not cfg.is_paper:
         return {"status": "error", "error": _PAPER_ONLY_ERROR}
 
-    clean_id = str(order_id or "").strip()
-    if not clean_id:
-        return {"status": "error", "error": "order_id is required"}
-    if not clean_id.startswith(_PAPER_ORDER_PREFIX):
-        # The paper profile reads the real account, so a live order's id can
-        # arrive here; acknowledging it would report a cancel that never
-        # happened while the real order keeps working.
-        return {
-            "status": "error",
-            "error": (
-                f"order {clean_id!r} was not issued by this paper simulator, so it "
-                "cannot be cancelled here; cancel a real order with the broker"
-            ),
-        }
-
-    return {
-        "status": "ok",
-        "order_id": clean_id,
-        "symbol": symbol.strip().upper() if isinstance(symbol, str) and symbol.strip() else None,
-        "profile": cfg.profile,
-        "is_paper": True,
-        "cancelled": True,
-    }
+    return cancel_simulated_order(order_id, symbol, profile=cfg.profile)

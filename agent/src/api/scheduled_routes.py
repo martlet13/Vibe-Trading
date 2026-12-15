@@ -72,9 +72,20 @@ async def _dispatch_scheduled_research_job(job) -> Optional[str]:
         raise RuntimeError("Session runtime not enabled")
     # Pass a copy so the session runtime's internal config writes (e.g.
     # include_shell_tools) do not mutate the persisted scheduled-run config.
+    config = dict(job.config)
+    if job.project_id:
+        config["attach_policy"] = "explicit"
     session = svc.create_session(
-        title=f"scheduled-research:{job.id}", config=dict(job.config)
+        title=f"scheduled-research:{job.id}", config=config
     )
+    if job.project_id:
+        # The run works in the job's project, pinned like a user's attach
+        # (#2518). A project deleted since the job was saved must not stop the
+        # research: the run goes ahead unattached and the miss is logged.
+        try:
+            svc.set_project(session.session_id, job.project_id)
+        except Exception:  # noqa: BLE001 - the job's research run matters more than the attach
+            logger.warning("Scheduled job %s could not attach project %s", job.id, job.project_id, exc_info=True)
     logger.info(
         "dispatching scheduled research job %s via session %s",
         job.id,
@@ -101,13 +112,22 @@ def _read_scheduled_briefing(session_id: str) -> Optional[tuple[str, str]]:
     svc = host._get_session_service() if host else None
     if not svc:
         return None
-    for message in reversed(svc.get_messages(session_id, limit=50)):
-        if message.role != "assistant":
-            continue
-        status = (message.metadata or {}).get("status")
-        if isinstance(status, str) and status:
-            return status, message.content or ""
-    return None
+    # Every firing creates a fresh session. A retry must never forward a
+    # later private follow-up or a background wake to the scheduled channel.
+    thread_log = getattr(getattr(svc, "store", None), "thread_log", None)
+    if not callable(thread_log):
+        # Message lists cannot distinguish scheduled output from private follow-ups.
+        return None
+    from src.session.replay import project_turn
+
+    items = thread_log(session_id).read()
+    first = next((item for item in items if item.type == "turn_start"), None)
+    if first is None or first.get("origin") == "background":
+        return None
+    reply = project_turn(items, first.turn_id)
+    if not reply.status or reply.content is None:
+        return None
+    return reply.status, reply.content
 
 
 async def _send_scheduled_briefing(
@@ -152,6 +172,19 @@ async def _send_scheduled_briefing(
     )
 
 
+def _research_tokens(session_id: str) -> int | None:
+    host = _sys.modules.get("api_server") or _sys.modules.get("agent.api_server")
+    service = host._get_session_service()
+    # Each firing creates a fresh session. Later interactive follow-ups do
+    # not count against that firing.
+    for event in service.runtime(session_id).thread.read():
+        if event.type == "turn_end":
+            usage = event.get("usage") or {}
+            count = usage.get("totals", usage).get("total_tokens")
+            return count if type(count) is int and count > 0 else None
+    return None
+
+
 def _get_scheduled_research_executor():
     """Return the singleton scheduled research executor."""
     global _scheduled_research_executor
@@ -164,6 +197,7 @@ def _get_scheduled_research_executor():
             _dispatch_scheduled_research_job,
             enabled=_scheduled_research_scheduler_enabled(),
             briefing_reader=_read_scheduled_briefing,
+            usage_reader=_research_tokens,
             channel_sender=_send_scheduled_briefing,
             internal_dispatcher=resolve_scheduled_internal_callable,
         )
@@ -171,7 +205,7 @@ def _get_scheduled_research_executor():
 
 
 def _start_scheduled_research_executor() -> None:
-    """Start scheduled research execution when explicitly enabled.
+    """Start scheduled research execution unless explicitly disabled.
 
     Single-writer invariant: the FastAPI lifespan is the SOLE owner of this
     call (``src/scheduled_research/store.py``); a duplicate ``start()`` is a
@@ -182,7 +216,8 @@ def _start_scheduled_research_executor() -> None:
         return
     from src.scheduling.system_jobs import ensure_system_jobs
 
-    ensure_system_jobs(_get_scheduled_research_store())
+    store = _get_scheduled_research_store()
+    ensure_system_jobs(store)
     _get_scheduled_research_executor().start()
 
 
@@ -267,6 +302,9 @@ class CreateScheduledRunRequest(BaseModel):
     end_at: Optional[int] = Field(
         None, description="Epoch-ms boundary after which no further run is dispatched"
     )
+    project_id: Optional[str] = Field(
+        None, description="Research project each run works in; its briefing is saved there as a note revision"
+    )
 
 
 class UpdateScheduledRunRequest(BaseModel):
@@ -306,6 +344,7 @@ class UpdateScheduledRunRequest(BaseModel):
     end_at: Optional[int] = Field(
         None, description="Replacement epoch-ms end boundary; null removes it"
     )
+    project_id: Optional[str] = Field(None, description="Replacement research project; null removes it")
 
 
 class PlaybookResponse(BaseModel):
@@ -370,10 +409,15 @@ class CreateRunFromPlaybookRequest(BaseModel):
     delivery_target_ref: Optional[str] = None
     delivery_format: Optional[Literal["html", "pdf"]] = None
     protect_pdf: bool = False
+    project_id: Optional[str] = None
 
 
 class ScheduledRunResponse(BaseModel):
     """API response for a single scheduled job."""
+
+    paused: bool = False
+    execution_result: Optional[str] = None
+    run_history: list[dict[str, Any]] = Field(default_factory=list)
 
     id: str
     prompt: str
@@ -403,6 +447,36 @@ class ScheduledRunResponse(BaseModel):
     delivery_attempts: int = 0
     delivery_provider_message_id: Optional[str] = None
     last_verdict: Optional[Dict[str, Any]] = None
+    project_id: Optional[str] = None
+    project_note_id: Optional[str] = None
+
+
+def _checked_project_target(project_id: Optional[str]) -> Optional[str]:
+    """Return a job's project target after checking that it exists.
+
+    Args:
+        project_id: Requested ``prj_`` id, or None.
+
+    Returns:
+        The id, or None.
+
+    Raises:
+        HTTPException: 422 for a malformed or unknown project.
+    """
+    from src.scheduled_research.models import validate_project_target
+
+    if project_id is None:
+        return None
+    try:
+        validate_project_target(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    from src.projects.shared import get_store
+
+    record = get_store().get_project(project_id)
+    if record is None:
+        raise HTTPException(status_code=422, detail=f"project {project_id} not found")
+    return record.project_id
 
 
 def _job_to_response(job: ScheduledResearchJob) -> "ScheduledRunResponse":
@@ -470,6 +544,9 @@ def register_scheduled_routes(
         h = _sys.modules.get("api_server") or _sys.modules.get("agent.api_server")
         h._validate_path_param(value, kind)
 
+    from src.api.automation_routes import register_automation_routes
+
+    register_automation_routes(app, require_auth, _get_scheduled_research_store, _job_to_response)
     # --- Routes ---
 
     @app.post(
@@ -592,6 +669,7 @@ def register_scheduled_routes(
             delivery_target_label=delivery_target_label,
             delivery_format=request.delivery_format,
             protect_pdf=request.protect_pdf,
+            project_id=_checked_project_target(request.project_id),
         )
         _get_scheduled_research_store().upsert(job)
         return _job_to_response(job)
@@ -830,6 +908,9 @@ def register_scheduled_routes(
         job.timezone = timezone
         job.end_at = end_at
         job.next_run_at = next_run_at
+        if "project_id" in fields and request.project_id != job.project_id:
+            job.project_id = _checked_project_target(request.project_id)
+            job.project_note_id = None
         if delivery_changed:
             job.delivery_format = delivery_format
             job.protect_pdf = protect_pdf
@@ -842,7 +923,8 @@ def register_scheduled_routes(
             # newly-authored delivery configuration.
             job.delivery = DeliveryRecord(session_id=job.delivery.session_id)
 
-        store.upsert(job)
+        if not store.update_current(job):
+            raise HTTPException(status_code=409, detail="Scheduled run changed. Refresh and retry the edit.")
         return _job_to_response(job)
 
     @app.delete(
@@ -984,6 +1066,7 @@ def register_scheduled_routes(
                 status_code=422,
                 detail="PDF protection requested but no PDF password is configured",
             )
+        job.project_id = _checked_project_target(request.project_id)
 
         now_ms = int(time.time() * 1000)
         if request.end_at is not None:

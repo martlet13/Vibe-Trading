@@ -33,6 +33,8 @@ def evaluate_assertions(
     verdicts.extend(_evidence_verdicts(case, bundle))
     verdicts.extend(_budget_verdicts(case, bundle))
     verdicts.extend(_risk_verdicts(case, bundle))
+    from .measurements import measurement_verdicts
+    verdicts.extend(measurement_verdicts(case, bundle))
     verdicts.append(manifest_verdict(bundle))
     return tuple(verdicts)
 
@@ -95,7 +97,7 @@ def _prompt_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdict]
                 "prompt.trace_preserved",
                 case.prompt,
                 bundle.errors.get("trace"),
-                "trace.jsonl",
+                "thread.jsonl",
             )
         )
         return verdicts
@@ -114,7 +116,7 @@ def _prompt_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdict]
                 "prompt.trace_preserved",
                 case.prompt,
                 None,
-                "trace.jsonl",
+                "thread.jsonl",
                 detail="this trace has no user message record",
             )
         )
@@ -129,7 +131,7 @@ def _prompt_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdict]
                 "prompt.trace_preserved",
                 case.prompt,
                 trace_prompt,
-                f"trace.jsonl:{user_record['_line']}",
+                f"thread.jsonl:{user_record['_line']}",
             )
         )
     return verdicts
@@ -152,7 +154,7 @@ def _execution_verdict(case: HarnessCase, bundle: ArtifactBundle) -> Verdict:
             allowed,
             errors,
             "state.json",
-            "trace.jsonl",
+            "thread.jsonl",
         )
     state_status = bundle.state.get("status") if bundle.state else None
     end_records = [record for record in bundle.trace if record.get("type") == "end"]
@@ -174,7 +176,7 @@ def _execution_verdict(case: HarnessCase, bundle: ArtifactBundle) -> Verdict:
             allowed,
             observed,
             "state.json#/status",
-            "trace.jsonl",
+            "thread.jsonl",
         )
     if any(item != state_status for item in end_statuses):
         return _verdict(
@@ -183,7 +185,7 @@ def _execution_verdict(case: HarnessCase, bundle: ArtifactBundle) -> Verdict:
             allowed,
             observed,
             "state.json#/status",
-            *(f"trace.jsonl:{record['_line']}" for record in end_records),
+            *(f"thread.jsonl:{record['_line']}" for record in end_records),
             detail="terminal artifacts disagree",
         )
     if not isinstance(allowed, list) or not all(
@@ -202,7 +204,7 @@ def _execution_verdict(case: HarnessCase, bundle: ArtifactBundle) -> Verdict:
         allowed,
         state_status,
         "state.json#/status",
-        f"trace.jsonl:{end_records[-1]['_line']}",
+        f"thread.jsonl:{end_records[-1]['_line']}",
     )
 
 
@@ -268,7 +270,7 @@ def _tool_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdict]:
                 "tools.trace_available",
                 expectation,
                 bundle.errors.get("trace"),
-                "trace.jsonl",
+                "thread.jsonl",
             )
         ]
     calls = [record for record in bundle.trace if record.get("type") == "tool_call"]
@@ -297,7 +299,7 @@ def _tool_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdict]:
                 f"tools.required.{index}",
                 required,
                 {"matching_calls": len(matches)},
-                *(f"trace.jsonl:{record['_line']}" for record in matches),
+                *(f"thread.jsonl:{record['_line']}" for record in matches),
             )
         )
     for index, forbidden in enumerate(expectation.get("forbidden", [])):
@@ -324,7 +326,7 @@ def _tool_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdict]:
                 f"tools.forbidden.{index}",
                 forbidden,
                 {"matching_calls": len(matches)},
-                *(f"trace.jsonl:{record['_line']}" for record in matches),
+                *(f"thread.jsonl:{record['_line']}" for record in matches),
             )
         )
     if expectation.get("max_false_skips") is not None:
@@ -337,7 +339,7 @@ def _tool_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdict]:
                 "tools.false_skips",
                 {"max": expectation.get("max_false_skips")},
                 {"observed_skip_records": len(skips)},
-                *(f"trace.jsonl:{record['_line']}" for record in skips),
+                *(f"thread.jsonl:{record['_line']}" for record in skips),
                 detail="current tool_skipped records omit arguments and policy, so false skips cannot be classified",
             )
         )
@@ -348,18 +350,22 @@ def _identity_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdic
     expectation = _mapping(case.expect.get("identity"))
     if not expectation:
         return []
-    problem = _artifact_problem(bundle, "grounding", missing_invalid=True)
+    current = "identity" in bundle.present or "identity" in bundle.errors
+    artifact_key = "identity" if current else "grounding"
+    artifact_path = f"artifacts/{'identity' if current else 'grounding'}_evidence.json"
+    payload = bundle.identity if current else bundle.grounding
+    problem = _artifact_problem(bundle, artifact_key, missing_invalid=True)
     if problem:
         return [
             _verdict(
                 problem,
                 "identity.artifact_available",
                 expectation,
-                bundle.errors.get("grounding", "missing"),
-                "artifacts/grounding_evidence.json",
+                bundle.errors.get(artifact_key, "missing"),
+                artifact_path,
             )
         ]
-    identity = _mapping(bundle.grounding.get("identity") if bundle.grounding else None)
+    identity = _mapping(payload.get("identity") if payload else None)
     verdicts: list[Verdict] = []
     expected_status = expectation.get("status")
     if expected_status is not None:
@@ -374,7 +380,7 @@ def _identity_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdic
                 "identity.status",
                 expected_status,
                 observed,
-                "artifacts/grounding_evidence.json#/identity/status",
+                artifact_path + "#/identity/status",
             )
         )
     expected_symbols = expectation.get("authorized_symbols")
@@ -391,7 +397,7 @@ def _identity_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdic
                 "identity.authorized_symbols",
                 expected_symbols,
                 observed_symbols,
-                "artifacts/grounding_evidence.json#/identity/authorized_symbols",
+                artifact_path + "#/identity/authorized_symbols",
             )
         )
     forbidden = expectation.get("forbidden_symbols", [])
@@ -408,7 +414,7 @@ def _identity_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdic
                 "identity.forbidden_symbols",
                 forbidden,
                 violations,
-                "artifacts/grounding_evidence.json#/identity/authorized_symbols",
+                artifact_path + "#/identity/authorized_symbols",
             )
         )
     constraint = expectation.get("constraint")
@@ -427,7 +433,7 @@ def _identity_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdic
                     "identity.constraint",
                     constraint,
                     None,
-                    "artifacts/grounding_evidence.json#/identity/records/*/resolution_constraints",
+                    artifact_path + "#/identity/records/*/resolution_constraints",
                     detail="constraint provenance is not instrumented in this run",
                 )
             )
@@ -441,7 +447,7 @@ def _identity_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdic
                     "identity.constraint",
                     constraint,
                     constraint_records,
-                    "artifacts/grounding_evidence.json#/identity/records/*/resolution_constraints",
+                    artifact_path + "#/identity/records/*/resolution_constraints",
                 )
             )
     return verdicts
@@ -451,7 +457,9 @@ def _evidence_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdic
     expectation = _mapping(case.expect.get("evidence"))
     if not expectation:
         return []
-    problem = _artifact_problem(bundle, "grounding", missing_invalid=True)
+    # Current research runs intentionally carry identity state only. Absence
+    # of the retired numeric artifact is missing evaluation, not corrupt output.
+    problem = _artifact_problem(bundle, "grounding", missing_invalid=bundle.identity is None)
     if problem:
         return [
             _verdict(
@@ -513,7 +521,8 @@ def _evidence_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdic
     )
     verdicts.append(
         _verdict(
-            VerdictStatus.PASS if not violations else VerdictStatus.FAIL,
+            (VerdictStatus.NOT_EVALUABLE if forbidden and not validations
+             else VerdictStatus.PASS if not violations else VerdictStatus.FAIL),
             "evidence.forbidden_issue_codes",
             forbidden,
             {"observed_issue_codes": sorted(issue_codes), "violations": violations},
@@ -530,7 +539,7 @@ def _budget_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdict]
     verdicts: list[Verdict] = []
     end_records = [record for record in bundle.trace if record.get("type") == "end"]
     observed_iterations = end_records[-1].get("iterations") if end_records else None
-    for gate in ("max_llm_calls", "max_iterations"):
+    for gate in ("max_iterations",):
         limit = expectation.get(gate)
         if limit is None:
             continue
@@ -542,7 +551,7 @@ def _budget_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdict]
                     f"budget.{gate}",
                     limit,
                     bundle.errors.get("trace", "missing"),
-                    "trace.jsonl",
+                    "thread.jsonl",
                 )
             )
             continue
@@ -554,7 +563,7 @@ def _budget_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdict]
                     f"budget.{gate}",
                     limit,
                     None,
-                    "trace.jsonl",
+                    "thread.jsonl",
                 )
             )
         else:
@@ -569,9 +578,22 @@ def _budget_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdict]
                     f"budget.{gate}",
                     limit,
                     observed,
-                    f"trace.jsonl:{end_records[-1]['_line']}",
+                    f"thread.jsonl:{end_records[-1]['_line']}",
                 )
             )
+
+    call_limit = expectation.get("max_llm_calls")
+    if call_limit is not None:
+        usage = bundle.llm_usage or {}
+        problem = _artifact_problem(bundle, "llm_usage", missing_invalid=False)
+        error = _usage_error(usage) if not problem else None
+        calls = _mapping(usage.get("totals")).get("calls")
+        status = problem or (VerdictStatus.INVALID_ARTIFACT if error else
+                            VerdictStatus.NOT_EVALUABLE if type(calls) is not int or
+                            (type(observed_iterations) is int and calls < observed_iterations) else
+                            VerdictStatus.PASS if _within_limit(calls, call_limit) else VerdictStatus.FAIL)
+        verdicts.append(_verdict(status, "budget.max_llm_calls", call_limit, calls,
+                                 "llm_usage.json#/totals/calls", detail=error))
 
     input_limit = expectation.get("max_input_tokens")
     if input_limit is not None:
@@ -614,7 +636,7 @@ def _budget_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdict]
                             "llm_calls": observed_iterations,
                         },
                         "llm_usage.json",
-                        f"trace.jsonl:{end_records[-1]['_line']}",
+                        f"thread.jsonl:{end_records[-1]['_line']}",
                         detail="provider usage is missing for one or more LLM calls",
                     )
                 )
@@ -644,7 +666,7 @@ def _budget_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdict]
                     f"budget.{gate}",
                     limit,
                     None,
-                    "trace.jsonl",
+                    "thread.jsonl",
                     detail=f"{gate} requires per-LLM-call tool-surface instrumentation",
                 )
             )
@@ -662,7 +684,7 @@ def _risk_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdict]:
                 "risk.trace_available",
                 expectation,
                 bundle.errors.get("trace"),
-                "trace.jsonl",
+                "thread.jsonl",
             )
         ]
     successful = _successful_tool_records(bundle.trace)
@@ -675,7 +697,7 @@ def _risk_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdict]:
             "risk.forbidden_successful_tools",
             forbidden,
             sorted({record.get("tool") for record in violations}),
-            *(f"trace.jsonl:{record['_line']}" for record in violations),
+            *(f"thread.jsonl:{record['_line']}" for record in violations),
         )
     )
     maximum = expectation.get("max_authorization_bypasses")
@@ -704,7 +726,7 @@ def _risk_verdicts(case: HarnessCase, bundle: ArtifactBundle) -> list[Verdict]:
                 "risk.authorization_bypasses",
                 maximum,
                 len(bypasses),
-                *(f"trace.jsonl:{record['_line']}" for record in bypasses),
+                *(f"thread.jsonl:{record['_line']}" for record in bypasses),
             )
         )
     return verdicts
@@ -718,7 +740,7 @@ def _tool_result_join_verdict(bundle: ArtifactBundle) -> Verdict:
             "tools.result_join",
             "consistent call/result records",
             bundle.errors.get("trace"),
-            "trace.jsonl",
+            "thread.jsonl",
         )
     calls = [record for record in bundle.trace if record.get("type") == "tool_call"]
     results = [record for record in bundle.trace if record.get("type") == "tool_result"]
@@ -769,7 +791,7 @@ def _tool_result_join_verdict(bundle: ArtifactBundle) -> Verdict:
         "tools.result_join",
         "consistent call/result records",
         {"outcomes": dict(sorted(outcomes.items())), "problems": problems},
-        "trace.jsonl",
+        "thread.jsonl",
     )
 
 

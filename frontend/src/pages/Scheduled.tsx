@@ -1,8 +1,11 @@
+import { TaskInbox } from "./TaskInbox";
+import { AutomationPanel, ResearchControls } from "./AutomationPanel";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
-import { CalendarClock, Loader2, Pencil, Plus, Save, Trash2, X } from "lucide-react";
+import { CalendarClock, FolderKanban, Loader2, Pencil, Plus, Save, Trash2, X } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { api, ApiError, type ChannelAdapterStatus, type ScheduledRun } from "@/lib/api";
+import { api, ApiError, type ChannelAdapterStatus, type ProjectSummary, type ScheduledRun } from "@/lib/api";
 import {
   describeCadence,
   formatIntervalMs,
@@ -115,6 +118,9 @@ export function Scheduled() {
   const [deliveryFormat, setDeliveryFormat] = useState<EmailDeliveryFormat>("");
   const [protectPdf, setProtectPdf] = useState(false);
   const [emailPdfPasswordConfigured, setEmailPdfPasswordConfigured] = useState(false);
+  // Optional research project every run works in (#2518); "" means none.
+  const [projectId, setProjectId] = useState("");
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [saving, setSaving] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
 
@@ -135,7 +141,7 @@ export function Scheduled() {
     try {
       const rows = await api.listScheduledRuns(controller.signal);
       if (seq !== refreshSeq.current) return;
-      setRuns(rows);
+      setRuns(rows.filter(row => !["system:thesis-review","system:paper-settle","system:memory-consolidation"].includes(row.id)));
       setListError(null);
     } catch (error) {
       if (seq !== refreshSeq.current || controller.signal.aborted) return;
@@ -189,6 +195,18 @@ export function Scheduled() {
     };
   }, []);
 
+  useEffect(() => {
+    let cancelled = false;
+    // All statuses, so a job whose project was archived still shows its name.
+    Promise.resolve()
+      .then(() => api.listProjects("all"))
+      .then((result) => { if (!cancelled) setProjects(result.projects ?? []); })
+      .catch(() => { if (!cancelled) setProjects([]); });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // Auto-disarm an armed delete after a few seconds (blur is unreliable on
   // Safari/iOS, where buttons do not take focus on click).
   useEffect(() => {
@@ -220,6 +238,7 @@ export function Scheduled() {
     setDeliveryTargetRef(null);
     setDeliveryFormat("");
     setProtectPdf(false);
+    setProjectId("");
     setComposerError(null);
   }
 
@@ -234,6 +253,7 @@ export function Scheduled() {
     setDeliveryTargetRef(run.delivery_target_ref);
     setDeliveryFormat(run.delivery_format === "html" || run.delivery_format === "pdf" ? run.delivery_format : "");
     setProtectPdf(run.protect_pdf === true);
+    setProjectId(run.project_id ?? "");
     setComposerError(null);
 
     if (cadence.kind === "daily") {
@@ -282,6 +302,8 @@ export function Scheduled() {
         delivery_format: channel === "email" && deliveryFormat ? deliveryFormat : null,
         protect_pdf: channel === "email" && deliveryFormat === "pdf" && protectPdf,
         delivery_target_ref: channel ? deliveryTargetRef : null,
+        // On edit, null removes the project; an unchanged id leaves the job's note in place.
+        project_id: projectId || null,
       };
       if (editingId) {
         await api.updateScheduledRun(editingId, payload);
@@ -373,6 +395,15 @@ export function Scheduled() {
   }
 
   function statusLabel(run: ScheduledRun): { label: string; tone: "success" | "danger" | "warning" | "neutral" } {
+    if (run.paused) return { label: t("automation.paused"), tone: "neutral" };
+    if (run.execution_result && run.status === "completed") {
+      switch (run.execution_result) {
+        case "queued": return { label: t("automation.queued"), tone: "warning" };
+        case "skipped": return { label: t("automation.skipped"), tone: "neutral" };
+        case "completed": return { label: t("scheduled.statusCompleted"), tone: "success" };
+        default: return { label: t("scheduled.statusFailed"), tone: "danger" };
+      }
+    }
     switch (run.status) {
       case "completed":
         return { label: t("scheduled.statusCompleted"), tone: "success" };
@@ -417,6 +448,8 @@ export function Scheduled() {
         </div>
       </header>
 
+      <TaskInbox />
+      <AutomationPanel />
       <form onSubmit={handleSubmit} className="space-y-4 rounded-lg border bg-card p-4">
         {editingId && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/40 px-3 py-2">
@@ -526,6 +559,33 @@ export function Scheduled() {
               ))}
             </select>
           </div>
+        </div>
+
+        <div className="space-y-1.5">
+          <label htmlFor="scheduled-project" className={labelClass}>
+            {t("scheduled.projectLabel")}
+          </label>
+          <select
+            id="scheduled-project"
+            value={projectId}
+            onChange={(e) => setProjectId(e.target.value)}
+            className={fieldClass}
+          >
+            <option value="">{t("scheduled.projectNone")}</option>
+            {projects
+              .filter((project) => project.status === "active" || project.project_id === projectId)
+              .map((project) => (
+                <option key={project.project_id} value={project.project_id}>
+                  {project.status === "archived"
+                    ? `${project.name} · ${t("projects.status_archived")}`
+                    : project.name}
+                </option>
+              ))}
+            {projectId && !projects.some((project) => project.project_id === projectId) && (
+              <option value={projectId}>{projectId}</option>
+            )}
+          </select>
+          <p className={hintClass}>{t("scheduled.projectHint")}</p>
         </div>
 
         <div className="grid gap-4 sm:grid-cols-2">
@@ -742,7 +802,7 @@ export function Scheduled() {
                     </div>
                     <p className="line-clamp-2 break-words text-sm text-muted-foreground">{run.prompt}</p>
                     <p className={hintClass}>
-                      {run.status === "expired"
+                      {run.paused || run.status === "expired" || run.status === "failed"
                         ? t("scheduled.noFurtherRuns", { defaultValue: "No further runs" })
                         : t("scheduled.nextRun", {
                             when: formatInZone(run.next_run_at, zone, locale),
@@ -754,6 +814,18 @@ export function Scheduled() {
                           defaultValue: "Ends {{when}}",
                           when: formatInZone(run.end_at, zone, locale),
                         })}
+                      </p>
+                    )}
+                    {run.project_id && (
+                      <p className={cn(hintClass, "flex items-center gap-1")}>
+                        <FolderKanban className="h-3.5 w-3.5" aria-hidden />
+                        {t("scheduled.projectSummary")}{" "}
+                        <Link
+                          to={`/projects/${encodeURIComponent(run.project_id)}${run.project_note_id ? `?note=${encodeURIComponent(run.project_note_id)}` : ""}`}
+                          className="text-foreground hover:text-primary hover:underline"
+                        >
+                          {projects.find((project) => project.project_id === run.project_id)?.name ?? run.project_id}
+                        </Link>
                       </p>
                     )}
                     {run.last_error && (
@@ -798,8 +870,26 @@ export function Scheduled() {
                       </>
                     )}
                     {verdictCell(run)}
+                    {!!run.run_history?.length && (
+                      <details className={hintClass}>
+                        <summary className="cursor-pointer">{t("automation.history")}</summary>
+                        {run.run_history.map((entry, index) => (
+                          <div key={index} className="mt-2 flex flex-wrap gap-3">
+                            {entry.session_id ? (
+                              <Link className="underline" to={"/?session=" + encodeURIComponent(entry.session_id)}>
+                                {formatInZone(entry.at, zone, locale)}
+                              </Link>
+                            ) : formatInZone(entry.at, zone, locale)}
+                            <span>{entry.result === "queued" ? t("automation.queued") :
+                              entry.result === "completed" ? t("scheduled.statusCompleted") : t("scheduled.statusFailed")}</span>
+                            {entry.tokens != null && <span>{entry.tokens.toLocaleString()} {t("agent.tokenUsage.live")}</span>}
+                          </div>
+                        ))}
+                      </details>
+                    )}
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  {run.source_type!=="system"&&<div className="flex flex-wrap items-center gap-1.5">
+                    {!["expired","cancelled","running"].includes(run.status)&&<ResearchControls id={run.id} paused={run.paused} failed={run.status==="failed"} refresh={refresh} />}
                     <button
                       type="button"
                       onClick={() => beginEdit(run)}
@@ -846,7 +936,7 @@ export function Scheduled() {
                         {t("scheduled.delete")}
                       </button>
                     )}
-                  </div>
+                  </div>}
                 </li>
               );
             })}

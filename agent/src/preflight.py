@@ -1,13 +1,17 @@
 """Startup preflight checks for data sources and LLM provider.
 
-Runs connectivity checks at startup and prints a status table.
-Non-critical failures are warnings (degraded functionality),
-LLM provider failure is critical (blocks startup).
+Prints a status table at startup. The LLM provider is the only service it
+contacts; a failure there is critical (blocks startup). Data sources are only
+checked for being installed or configured, never contacted: a source is tried
+when a request needs it, and its chain falls back from there. A startup probe
+of OKX was flagged by Chinese security software, because www.okx.com resolves
+through awscn.okpool.top from mainland China (#2178).
 """
 
 from __future__ import annotations
 
-import os
+from src.product.tool_policy import ToolPolicy
+
 from dataclasses import dataclass
 from importlib.util import find_spec
 from typing import List, Optional
@@ -16,6 +20,7 @@ from rich.console import Console
 from rich.table import Table
 
 from src.config.accessor import get_env_config, reset_env_config
+from src.providers.registry import get_provider_capabilities
 
 
 @dataclass(frozen=True)
@@ -31,7 +36,8 @@ class CheckResult:
 
 def _check_llm_provider() -> CheckResult:
     """Verify LLM provider connectivity."""
-    from src.providers.llm import _ensure_dotenv, _sync_provider_env, provider_diagnostics
+    from src.providers.settings import _ensure_dotenv, _sync_provider_env
+    from src.providers.diagnostics import provider_diagnostics
 
     _ensure_dotenv()
     # The EnvConfig singleton may have been cached before _ensure_dotenv()
@@ -61,8 +67,21 @@ def _check_llm_provider() -> CheckResult:
         )
 
     _sync_provider_env()
-    diagnostics = provider_diagnostics()
-    base_url = os.getenv("OPENAI_BASE_URL", "") or os.getenv("OPENAI_API_BASE", "")  # noqa: env-gate — diagnostic base URL fallback
+    from src.providers.settings import resolve_config
+    try:
+        diagnostics = provider_diagnostics(policy=ToolPolicy.from_config(get_env_config()))
+        base_url = resolve_config().base_url
+    except (RuntimeError, ValueError, KeyError) as exc:
+        # A configuration the runtime refuses (a removed provider, a custom provider with no
+        # active profile) is a failed check, not a crash: the server must still start so the
+        # provider can be changed in Settings.
+        return CheckResult(
+            name=f"LLM ({provider})",
+            status="error",
+            message=str(exc),
+            impact="agent cannot function",
+            critical=True,
+        )
     proxy_label = ",".join(sorted(diagnostics.get("proxy", {}).keys())) or "none"
     diag_hint = (
         f"base={diagnostics['base_url']} "
@@ -71,7 +90,8 @@ def _check_llm_provider() -> CheckResult:
         f"proxy={proxy_label}"
     )
 
-    if provider.lower() in {"openai-codex", "openai_codex"}:
+    backend = get_provider_capabilities(provider).backend
+    if backend == "openai_codex":
         try:
             from src.providers.openai_codex import get_openai_codex_login_status
 
@@ -100,7 +120,7 @@ def _check_llm_provider() -> CheckResult:
             impact="",
         )
 
-    if provider.lower() in {"copilot", "github-copilot"}:
+    if backend == "copilot":
         from src.providers.copilot_auth import get_copilot_auth_status
 
         authenticated, status_message = get_copilot_auth_status()
@@ -119,7 +139,7 @@ def _check_llm_provider() -> CheckResult:
             impact="",
         )
 
-    if provider.lower() == "claude-cli":
+    if backend == "claude_cli":
         from src.providers.claude_cli import get_claude_cli_auth_status
 
         logged_in, auth_method = get_claude_cli_auth_status()
@@ -169,63 +189,6 @@ def _check_llm_provider() -> CheckResult:
             message=f"{type(exc).__name__}: {exc} | {diag_hint}",
             impact="agent cannot function",
             critical=True,
-        )
-
-
-def _check_okx() -> CheckResult:
-    """Check OKX public API reachability."""
-    try:
-        import requests
-
-        resp = requests.get(
-            "https://www.okx.com/api/v5/market/candles",
-            params={"instId": "BTC-USDT", "bar": "1D", "limit": "1"},
-            timeout=10,
-        )
-        data = resp.json()
-        if data.get("code") == "0":
-            return CheckResult(name="OKX API", status="ready", message="reachable", impact="")
-        return CheckResult(
-            name="OKX API",
-            status="error",
-            message=f"API returned code={data.get('code')}: {data.get('msg', '')}",
-            impact="crypto backtest unavailable",
-        )
-    except Exception as exc:
-        return CheckResult(
-            name="OKX API",
-            status="error",
-            message=f"{type(exc).__name__}: {exc}",
-            impact="crypto backtest unavailable",
-        )
-
-
-def _check_yfinance() -> CheckResult:
-    """Check yfinance availability."""
-    try:
-        import yfinance  # noqa: F401
-    except ImportError:
-        return CheckResult(
-            name="yfinance",
-            status="skipped",
-            message="package not installed",
-            impact="US/HK equity backtest unavailable",
-        )
-
-    try:
-        import yfinance as yf
-
-        ticker = yf.Ticker("AAPL")
-        info = ticker.fast_info
-        if hasattr(info, "last_price") and info.last_price:
-            return CheckResult(name="yfinance", status="ready", message="reachable", impact="")
-        return CheckResult(name="yfinance", status="ready", message="reachable (no price data)", impact="")
-    except Exception as exc:
-        return CheckResult(
-            name="yfinance",
-            status="error",
-            message=f"{type(exc).__name__}: {exc}",
-            impact="US/HK equity backtest unavailable",
         )
 
 
@@ -314,8 +277,6 @@ def run_preflight(console: Optional[Console] = None) -> List[CheckResult]:
 
     checks = [
         _check_llm_provider,
-        _check_okx,
-        _check_yfinance,
         _check_tushare,
         _check_akshare,
         _check_ccxt,

@@ -9,6 +9,10 @@ Covers the two halves of the bug:
 
 from __future__ import annotations
 
+from src.tools.path_utils import FileRoots
+from src.config.accessor import get_env_config
+
+
 from typing import Dict, List
 
 import pandas as pd
@@ -45,18 +49,15 @@ class TestLocalSourceEngineRouting:
         assert isinstance(engine, ChinaAEngine)
 
     # Sources with no Wave-1 branch in ``_create_market_engine``. Each is a
-    # registered A-share source that a caller can name explicitly -- the
-    # data-routing skill lists baostock/tencent/mootdx/eastmoney as A-share
-    # sources, and ``skills/mootdx/SKILL.md`` documents
-    # ``run(strategy=..., source="mootdx")``. Naming any of them used to route
-    # A-shares to CryptoEngine: no stamp tax, no T+1, no price limits, no
+    # registered source that a caller can name explicitly. The
+    # old routing sent A-shares to CryptoEngine: no stamp tax, no T+1, no price limits, no
     # 100-share lots, and an 8-hourly perpetual funding fee charged against
     # the position. ``"auto"`` is branchless here too -- the runner resolves it
     # through ``_detect_primary_source`` before calling, but this function must
     # not depend on that.
     @pytest.mark.parametrize(
         "source",
-        ["local", "tencent", "eastmoney", "baostock", "mootdx", "sina", "stooq",
+        ["local", "tencent", "eastmoney", "baostock", "sina",
          "yahoo", "auto"],
     )
     def test_branchless_sources_route_a_share_to_china_a_engine(
@@ -233,7 +234,7 @@ class TestNoNetworkFallbackIsPerSymbolToo:
 
     # Every member of the set is pinned, not only ``local``: with the guard
     # narrowed to ``primary_source != "local"`` the suite stayed green while
-    # fmp / tickerall / nobitex / wallex kept filling gaps from the
+    # fmp / nobitex / wallex kept filling gaps from the
     # network. A source added to the set later is covered the moment it lands.
     @pytest.mark.parametrize("source", sorted(_NO_NETWORK_FALLBACK_SOURCES))
     def test_missing_symbol_raises_instead_of_reaching_the_network(
@@ -257,7 +258,7 @@ class TestNoNetworkFallbackIsPerSymbolToo:
         )
 
         with pytest.raises(NoAvailableSourceError, match="MSFT.US"):
-            fetch_data_map(self._config(source=source))
+            fetch_data_map(self._config(source=source), roots=FileRoots.from_config(get_env_config().api))
 
     def test_a_fallback_source_still_reaches_the_chain(
         self, monkeypatch: pytest.MonkeyPatch,
@@ -297,7 +298,30 @@ class TestNoNetworkFallbackIsPerSymbolToo:
         monkeypatch.setattr("backtest.runner.LOADER_REGISTRY", {"yahoo": _Fallback})
         monkeypatch.setattr("backtest.runner.FALLBACK_CHAINS", {"us_equity": ["yahoo"]})
 
-        result = fetch_data_map(self._config(source="tencent"))
+        result = fetch_data_map(self._config(source="tencent"), roots=FileRoots.from_config(get_env_config().api))
 
         assert reached == ["MSFT.US"]
         assert sorted(result.data_map) == ["AAPL.US", "MSFT.US"]
+
+
+def test_explicit_local_cannot_fall_through_to_tushare(monkeypatch):
+    from backtest import runner
+    from backtest.loaders import registry
+
+    registry._ensure_registered()
+    monkeypatch.setattr(registry.LOADER_REGISTRY["local"], "is_available", lambda self: False)
+    monkeypatch.setitem(registry.LOADER_REGISTRY, "tushare", lambda: pytest.fail("unexpected network loader"))
+    with pytest.raises(runner.NoAvailableSourceError, match="local"):
+        runner._fetch_source_data_map({"source": "local", "codes": ["local:AAPL.US"]})
+
+
+def test_auto_cannot_reopen_a_failed_market_chain(monkeypatch):
+    from backtest import runner
+
+    def unavailable(market):
+        raise runner.NoAvailableSourceError("chain exhausted")
+
+    monkeypatch.setattr(runner, "resolve_loader", unavailable)
+    monkeypatch.setattr(runner, "_get_loader", lambda name: pytest.fail("unexpected fallback"))
+    with pytest.raises(runner.NoAvailableSourceError, match="chain exhausted"):
+        runner._fetch_source_data_map({"source": "auto", "codes": ["AAPL.US"]})

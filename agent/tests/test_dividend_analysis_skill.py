@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.agent.skills import SkillsLoader, _parse_frontmatter
+from src.product.resources.frontmatter import parse_frontmatter
+from src.product.resources.skills import SkillsLoader
 
 
 SKILL_DIR = Path(__file__).resolve().parents[1] / "src" / "skills" / "dividend-analysis"
@@ -14,11 +15,11 @@ SKILL_MD = SKILL_DIR / "SKILL.md"
 def test_dividend_analysis_skill_metadata() -> None:
     """Dividend analysis skill ships with valid frontmatter."""
     text = SKILL_MD.read_text(encoding="utf-8")
-    meta, body = _parse_frontmatter(text)
+    meta, body = parse_frontmatter(text)
 
     assert meta["name"] == "dividend-analysis"
     assert meta["category"] == "analysis"
-    assert "Dividend stock analysis" in meta["description"]
+    assert "Dividend investing" in meta["description"]
     assert "Yield-Trap Checklist" in body
 
 
@@ -49,5 +50,5 @@ def test_dividend_analysis_skill_loads_with_bundled_skills(tmp_path: Path) -> No
     descriptions = loader.get_descriptions()
 
     assert '<skill name="dividend-analysis">' in content
-    assert "Dividend stock analysis" in descriptions
+    assert "Dividend investing" in descriptions
     assert "### analysis" in descriptions

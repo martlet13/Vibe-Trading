@@ -334,12 +334,14 @@ def event_study(
     """Measure the abnormal return around a set of dated events.
 
     Args:
-        returns: Simple returns, rows indexed by date, one column per symbol.
+        returns: Simple returns, rows indexed by parseable dates, one column per
+            symbol. Rows are stably ordered by observation time before analysis.
         market_returns: Market returns on the same index. Extra index labels are
             allowed; missing ones are not.
         events: ``(symbol, event_date)`` pairs. ``event_date`` must be present in
             the frame's index, or the nearest earlier row is used and the event
-            is reported with the row it snapped to.
+            is reported with the row it snapped to. A timezone-free event uses
+            the timezone of the observations when one is available.
         event_window: Inclusive ``(start, end)`` in relative rows, e.g.
             ``(-5, 5)``. ``start`` may be positive if the window opens after the
             event, but must not exceed ``end``.
@@ -376,6 +378,12 @@ def event_study(
         raise ValueError("events is empty")
 
     index = returns.index
+    try:
+        observation_dates = pd.DatetimeIndex(pd.to_datetime(index, format="mixed", errors="raise"))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("returns index must contain parseable dates") from exc
+    if observation_dates.hasnans:
+        raise ValueError("returns index must not contain missing dates")
     missing_market = index.difference(market_returns.index)
     if len(missing_market):
         raise ValueError(
@@ -383,6 +391,12 @@ def event_study(
             "returns; align them before calling"
         )
     market_aligned = market_returns.reindex(index)
+    if not observation_dates.is_monotonic_increasing:
+        order = np.argsort(observation_dates.asi8, kind="stable")
+        returns = returns.iloc[order]
+        market_aligned = market_aligned.iloc[order]
+        index = returns.index
+        observation_dates = observation_dates.take(order)
 
     relative_days = list(range(start, end + 1))
 
@@ -394,11 +408,26 @@ def event_study(
             dropped.append((symbol, event_date, "symbol not in returns frame"))
             continue
 
-        position = int(index.searchsorted(event_date, side="right")) - 1
+        try:
+            event_time = pd.Timestamp(event_date)
+        except (TypeError, ValueError):
+            dropped.append((symbol, event_date, "event date is not parseable"))
+            continue
+        if event_time.tzinfo is None and observation_dates.tz is not None:
+            event_time = event_time.tz_localize(
+                observation_dates.tz, ambiguous="NaT", nonexistent="NaT"
+            )
+        elif event_time.tzinfo is not None and observation_dates.tz is None:
+            dropped.append((symbol, event_date, "event timezone has no observation timezone"))
+            continue
+        if pd.isna(event_time):
+            dropped.append((symbol, event_date, "event date is not parseable"))
+            continue
+        position = int(observation_dates.searchsorted(event_time, side="right")) - 1
         if position < 0:
             dropped.append((symbol, event_date, "event date is before the frame starts"))
             continue
-        if event_date > index[-1]:
+        if event_time > observation_dates[-1]:
             dropped.append((symbol, event_date, "event date is after the frame ends"))
             continue
 

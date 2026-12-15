@@ -27,7 +27,9 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 import pandas as pd
 
+from backtest.loaders.base import bar_label
 from backtest.metrics import effective_bars_per_year
+from backtest.risk_xray_drawdowns import describe_drawdown_episodes
 from backtest.validation import _json_safe
 
 MIN_HISTORY_DAYS = 30
@@ -64,7 +66,9 @@ def _validate_weights(
 
     unknown = [sym for sym in weights if sym not in closes.columns]
     if unknown:
-        raise ValueError(f"weights reference symbols with no price data: {sorted(unknown)}")
+        raise ValueError(
+            f"weights reference symbols with no price data: {sorted(unknown)}"
+        )
 
     cleaned: dict[str, float] = {}
     for sym, raw in weights.items():
@@ -79,7 +83,9 @@ def _validate_weights(
     if any(value < 0 for value in cleaned.values()):
         gross = sum(abs(value) for value in cleaned.values())
         if abs(gross - 1.0) > 1e-6:
-            warnings.append(f"weights preserved at gross exposure {gross:.6f}; concentration uses gross shares")
+            warnings.append(
+                f"weights preserved at gross exposure {gross:.6f}; concentration uses gross shares"
+            )
         return cleaned, warnings
 
     total = sum(cleaned.values())
@@ -98,6 +104,7 @@ def compute_risk_xray(
     periods_per_year: int | None = PERIODS_PER_YEAR,
     var_levels: Sequence[float] = VAR_LEVELS,
     min_history: int = MIN_HISTORY_DAYS,
+    observed: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
     """Compute the risk x-ray for a weighted basket.
 
@@ -111,6 +118,13 @@ def compute_risk_xray(
             ``calc_metrics``) — the runner's cross-market convention.
         var_levels: Tail levels for historical VaR / expected shortfall.
         min_history: Minimum valid bars a symbol must have to be included.
+        observed: Optional panel shaped like ``closes``, True where a symbol
+            reported a bar (even one with an unusable close). When given, dates
+            on which a kept symbol has no bar are dropped before returns are
+            taken, so a basket across calendars is measured between the dates
+            all its symbols share; a reported bar with a NaN close still breaks
+            its returns. ``None`` treats every NaN as a gap (the engine path,
+            whose closes are already aligned).
 
     Returns:
         A strict-JSON-safe dict (``json.dumps(..., allow_nan=False)`` must
@@ -137,7 +151,12 @@ def compute_risk_xray(
     for sym in weights:
         valid = int(frame[sym].count())
         if valid < min_history:
-            skipped.append({"symbol": sym, "reason": f"only {valid} valid bars (min {min_history})"})
+            skipped.append(
+                {
+                    "symbol": sym,
+                    "reason": f"only {valid} valid bars (min {min_history})",
+                }
+            )
         else:
             kept.append(sym)
     if not kept:
@@ -155,7 +174,16 @@ def compute_risk_xray(
             if total <= 0:
                 raise ValueError("surviving symbols have zero total weight")
             weights = {sym: value / total for sym, value in kept_weights.items()}
-            warnings.append("weights renormalized over symbols that survived the history filter")
+            warnings.append(
+                "weights renormalized over symbols that survived the history filter"
+            )
+
+    if observed is not None:
+        # A date a symbol never traded is a calendar difference, not a gap:
+        # drop it so a weekend or one-market holiday does not erase the next
+        # return for the whole basket (#2514).
+        shared = observed.reindex(index=frame.index, columns=kept).eq(True)
+        frame = frame.loc[shared.all(axis=1)]
 
     aligned = frame[kept].dropna(axis=0, how="any")
     if len(aligned) < 2:
@@ -173,6 +201,9 @@ def compute_risk_xray(
     w = np.array([weights[sym] for sym in kept], dtype=float)
     port = returns.to_numpy(dtype=float) @ w
     port_returns = pd.Series(port, index=returns.index)
+    # The row before the first valid return always has closes for every kept symbol.
+    first_return_position = frame[kept].index.get_loc(returns.index[0])
+    entry_label = frame[kept].index[first_return_position - 1]
 
     result: dict[str, Any] = {
         "inputs": {
@@ -180,13 +211,20 @@ def compute_risk_xray(
             "weights": {sym: round(float(weights[sym]), 8) for sym in kept},
             "aligned_days": int(len(aligned)),
             "return_observations": int(len(returns)),
-            "first_date": str(aligned.index[0]),
-            "last_date": str(aligned.index[-1]),
+            "first_date": bar_label(aligned.index[0]),
+            "last_date": bar_label(aligned.index[-1]),
         },
         "concentration": _concentration(w),
         "exposure": _exposure(w),
         "volatility": _volatility(port_returns, periods_per_year),
-        "drawdown": _drawdown(port_returns),
+        "risk_contributions": _risk_contributions(
+            returns, w, port_returns, periods_per_year
+        ),
+        "drawdown": _drawdown(
+            port_returns,
+            initial_label=str(entry_label),
+            complete=len(returns) == len(aligned) - 1,
+        ),
         "tail_risk": _tail_risk(port_returns, var_levels),
         "diversification": _diversification(returns, w, port_returns, periods_per_year),
         "correlation": _correlation(returns, port_returns),
@@ -244,6 +282,51 @@ def _volatility(port: pd.Series, ppy: int | None) -> dict[str, Any]:
     }
 
 
+def _risk_contributions(
+    returns: pd.DataFrame, weights: np.ndarray, port: pd.Series, ppy: int | None
+) -> dict[str, Any]:
+    """Euler volatility components, on the x-ray's shared return sample."""
+    assets = [
+        {"symbol": str(symbol), "risk_contribution": None, "contribution_pct": None}
+        for symbol in returns.columns
+    ]
+    result = {
+        "method": "historical covariance (Euler volatility decomposition)",
+        "status": "insufficient_observations",
+        "annualized_volatility": None,
+        "assets": assets,
+    }
+    if len(port) < 2:
+        return result
+    values = returns.to_numpy(dtype=float)
+    portfolio = port.to_numpy(dtype=float)
+    if not np.isfinite(values).all() or not np.isfinite(portfolio).all():
+        result["status"] = "non_finite_returns"
+        return result
+
+    vol = float(port.std(ddof=1))
+    annualize = _annualize_factor(ppy, port.index)
+    result["annualized_volatility"] = _finite(vol * annualize)
+    if vol == 0:
+        result["status"] = "zero_variance"
+        for row in assets:
+            row["risk_contribution"] = 0.0
+        return result
+
+    # Cov(r_i, r_p) avoids building and factoring an N-by-N covariance matrix.
+    covariance = (
+        (values - values.mean(axis=0)).T
+        @ (portfolio - portfolio.mean())
+        / (len(port) - 1)
+    )
+    components = weights * covariance / vol
+    result["status"] = "ok"
+    for row, component in zip(assets, components):
+        row["risk_contribution"] = _finite(component * annualize)
+        row["contribution_pct"] = _finite(100 * component / vol)
+    return result
+
+
 def _annualize_factor(ppy: int | None, index: Any) -> float:
     """Return the annualization factor ``sqrt(periods_per_year)``.
 
@@ -259,9 +342,18 @@ def _annualize_factor(ppy: int | None, index: Any) -> float:
     return math.sqrt(float(effective_bars_per_year(index)))
 
 
-def _drawdown(port: pd.Series) -> dict[str, Any]:
+def _drawdown(
+    port: pd.Series,
+    *,
+    initial_label: str | None = None,
+    complete: bool = True,
+) -> dict[str, Any]:
     if port.empty:
-        return {"max_drawdown": None, "max_drawdown_start": None, "max_drawdown_trough": None}
+        return {
+            "max_drawdown": None,
+            "max_drawdown_start": None,
+            "max_drawdown_trough": None,
+        }
     equity = (1.0 + port).cumprod()
     # The portfolio starts at wealth 1 before the first return observation.
     # Keeping that initial high-water mark also preserves the drawdown sign
@@ -270,11 +362,17 @@ def _drawdown(port: pd.Series) -> dict[str, Any]:
     dd = (equity - peak) / peak
     trough_idx = dd.idxmin()
     pre_trough = equity.loc[:trough_idx]
-    start_idx = port.index[0] if float(pre_trough.max()) < 1.0 else pre_trough.idxmax()
+    if float(pre_trough.max()) < 1.0:
+        start_idx = initial_label if initial_label is not None else port.index[0]
+    else:
+        start_idx = pre_trough.idxmax()
     return {
         "max_drawdown": _finite(float(dd.loc[trough_idx])),
-        "max_drawdown_start": str(start_idx),
-        "max_drawdown_trough": str(trough_idx),
+        "max_drawdown_start": bar_label(start_idx),
+        "max_drawdown_trough": bar_label(trough_idx),
+        "episodes": describe_drawdown_episodes(
+            equity, initial_label=initial_label, complete=complete
+        ),
     }
 
 
@@ -318,15 +416,16 @@ def _correlation(returns: pd.DataFrame, port: pd.Series) -> dict[str, Any]:
         }
     corr = returns.corr().to_numpy(dtype=float)
     n = corr.shape[0]
-    off_diag = [abs(corr[i, j]) for i in range(n) for j in range(i + 1, n)]
-    avg_pairwise = float(np.mean(off_diag)) if off_diag else None
+    # A flat holding has undefined correlations; it must not hide valid pairs.
+    pairs = [
+        (i, j) for i in range(n) for j in range(i + 1, n)
+        if math.isfinite(corr[i, j])
+    ]
+    avg_pairwise = float(np.mean([abs(corr[i, j]) for i, j in pairs])) if pairs else None
 
     max_pair = None
-    if off_diag:
-        i, j = max(
-            ((i, j) for i in range(n) for j in range(i + 1, n)),
-            key=lambda pair: abs(corr[pair[0], pair[1]]),
-        )
+    if pairs:
+        i, j = max(pairs, key=lambda pair: abs(corr[pair[0], pair[1]]))
         max_pair = {
             "symbols": [str(returns.columns[i]), str(returns.columns[j])],
             "corr": _finite(float(corr[i, j])),
@@ -346,7 +445,9 @@ def _correlation(returns: pd.DataFrame, port: pd.Series) -> dict[str, Any]:
     }
 
 
-def average_invested_weights(target_pos: pd.DataFrame) -> tuple[dict[str, float], float]:
+def average_invested_weights(
+    target_pos: pd.DataFrame,
+) -> tuple[dict[str, float], float]:
     """Derive the run's average basket from the target position frame.
 
     Returns ``(weights, avg_invested)``: the mean target weight per symbol
@@ -368,6 +469,18 @@ def average_invested_weights(target_pos: pd.DataFrame) -> tuple[dict[str, float]
     if not weights:
         raise ValueError("strategy held no average exposure")
     return weights, avg_invested
+
+
+def _drawdown_cell(value: object) -> str:
+    if value is None:
+        return "-"
+    return (
+        str(value)
+        .replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
 
 
 def render_risk_xray_markdown(report: dict[str, Any]) -> str:
@@ -407,6 +520,77 @@ def render_risk_xray_markdown(report: dict[str, Any]) -> str:
     if report["skipped"]:
         joined = ", ".join(item["symbol"] for item in report["skipped"])
         lines.append(f"- skipped: {joined}")
+    episodes = dd.get("episodes")
+    if episodes is not None:
+        lines.extend(
+            [
+                "",
+                "## Drawdown periods",
+                "",
+                "Constant-weight return model; durations count observed bars, not calendar days. "
+                f"Recovery comparisons use relative tolerance {episodes['recovery_rtol']:g}.",
+                "",
+            ]
+        )
+        if not episodes["available"]:
+            reason = episodes["reason"].replace("_", " ")
+            lines.append(f"Drawdown periods unavailable: {reason}.")
+        elif not episodes["items"]:
+            lines.append("No drawdown periods observed in this window.")
+        else:
+            lines.extend(
+                [
+                    f"Showing {len(episodes['items'])} of {episodes['total']} observed drawdowns.",
+                    "",
+                    "| Depth | Peak | Trough | Recovery | Observed bars |",
+                    "| --- | --- | --- | --- | --- |",
+                ]
+            )
+            for item in episodes["items"]:
+                peak, trough = _drawdown_cell(item["peak"]), _drawdown_cell(
+                    item["trough"]
+                )
+                recovery = (
+                    _drawdown_cell(item["recovery"])
+                    if item["recovery"] is not None
+                    else "Not recovered"
+                )
+                lines.append(
+                    f"| {item['depth']:.2%} | {peak} | {trough} | {recovery} | {item['duration_bars']} |"
+                )
+            if current := episodes["current"]:
+                lines.extend(
+                    [
+                        "",
+                        f"Ongoing drawdown period: maximum decline {current['depth']:.2%}; observed bars: {current['duration_bars']}",
+                        f"Window-end peak: {_drawdown_cell(current['peak'])}; "
+                        f"trough: {_drawdown_cell(current['trough'])}",
+                    ]
+                )
+    contributions = report.get("risk_contributions")
+    if contributions:
+        lines.extend(
+            [
+                "",
+                "## Risk contributions",
+                "",
+                "Negative components offset risk; shares may be negative or exceed 100%.",
+                "Shares are undefined when portfolio volatility is zero.",
+                "",
+                "| Symbol | Weight | Annualized vol contribution | Risk share |",
+                "| --- | ---: | ---: | ---: |",
+            ]
+        )
+        for row in contributions["assets"]:
+            symbol = row["symbol"]
+            values = [inputs["weights"].get(symbol), row["risk_contribution"]]
+            cells = [f"{value:.2%}" if value is not None else "n/a" for value in values]
+            share = row["contribution_pct"]
+            cells.append(f"{share:.2f}%" if share is not None else "n/a")
+            label = symbol.replace("|", "\\|").replace("\n", " ")
+            lines.append(f"| {label} | " + " | ".join(cells) + " |")
+        if contributions["status"] != "ok":
+            lines.append(f"\n- contribution status: {contributions['status']}")
     lines.append("")
     return "\n".join(lines)
 

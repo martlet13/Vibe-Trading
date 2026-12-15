@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from src.config.limits import TOOL_RESULT_LIMIT
-from src.agent.skills import SkillsLoader
+from src.product.resources.skills import SkillsLoader
 from src.tools.load_skill_tool import LoadSkillTool
 
 _SKILL_ROOT = Path(__file__).resolve().parents[1] / "src" / "skills"
@@ -107,3 +107,12 @@ class TestEverySkillIsFullyReachable:
         _, pages, _ = _read_all(tool, "tushare")
 
         assert 1 < pages <= 20
+
+
+def test_inline_code_heading_lookup_preserves_literal_priority_and_ambiguity():
+    from src.product.resources.skills import find_sections, split_sections
+
+    sections = split_sections("## `config.json` Format\nexample\n## `config.json` Format\nother\n")
+    assert len(find_sections(sections, "config.json Format")) == 2
+    literal = split_sections("## config.json Format\na\n## `config.json` Format\nb\n")
+    assert find_sections(literal, "config.json Format") == [literal[0]]

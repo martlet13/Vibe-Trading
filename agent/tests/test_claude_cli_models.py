@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from src.product.tool_policy import ToolPolicy
+from src.config.accessor import get_env_config
+
+
 import json
 import subprocess
 from types import SimpleNamespace
 
 import pytest
 
-from src.providers import claude_cli, claude_cli_models
+from src.providers import claude_cli
 from tests.claude_cli_helpers import (
     install_fake_cli,
     install_fake_init_cli,
@@ -58,7 +62,7 @@ def test_model_list_dedupes_on_resolved_name_and_keeps_levels(fake_init_cli) -> 
     set_reply, calls = fake_init_cli
     set_reply({"models": _CLI_MODELS})
 
-    models = claude_cli_models.list_claude_cli_models()
+    models = claude_cli.list_claude_cli_models()
 
     assert [m.model_id for m in models] == [
         "claude-opus-5-5",
@@ -79,7 +83,7 @@ def test_model_list_skips_lines_that_are_not_json(fake_init_cli) -> None:
     set_reply, _ = fake_init_cli
     set_reply({"models": [_CLI_MODELS[3]]})
 
-    models = claude_cli_models.list_claude_cli_models()
+    models = claude_cli.list_claude_cli_models()
 
     assert [m.model_id for m in models] == ["claude-sonnet-4-6"]
 
@@ -88,11 +92,11 @@ def test_model_list_is_cached_until_refresh(fake_init_cli) -> None:
     set_reply, calls = fake_init_cli
     set_reply({"models": _CLI_MODELS})
 
-    claude_cli_models.list_claude_cli_models()
-    claude_cli_models.list_claude_cli_models()
+    claude_cli.list_claude_cli_models()
+    claude_cli.list_claude_cli_models()
     assert len(calls()) == 1
 
-    claude_cli_models.list_claude_cli_models(refresh=True)
+    claude_cli.list_claude_cli_models(refresh=True)
     assert len(calls()) == 2
 
 
@@ -102,7 +106,7 @@ def test_model_list_failure_raises(fake_init_cli, reply) -> None:
     set_reply(reply)
 
     with pytest.raises(RuntimeError, match="model list unavailable"):
-        claude_cli_models.list_claude_cli_models()
+        claude_cli.list_claude_cli_models()
 
 
 # --- reasoning effort ---------------------------------------------------------
@@ -124,7 +128,7 @@ def test_effort_reaches_the_cli_only_when_it_is_a_cli_level(
     set_replies, calls = fake_cli
     set_replies({"payload": payload({"action": "final", "content": "ok"})})
 
-    claude_cli.ClaudeCliLLM(reasoning_effort=effort).invoke(
+    claude_cli.ClaudeCliLLM(policy=ToolPolicy.from_config(get_env_config()), reasoning_effort=effort).invoke(
         [{"role": "user", "content": "hi"}]
     )
 
@@ -142,16 +146,16 @@ def test_malformed_control_response_is_reported_not_crashed(monkeypatch) -> None
         return subprocess.CompletedProcess(cmd, 0, stdout=line + "\n", stderr="")
 
     monkeypatch.setenv("CLAUDE_CLI_PATH", "/bin/true")
-    monkeypatch.setattr(claude_cli_models, "_model_cache", {})
+    monkeypatch.setattr(claude_cli, "_model_cache", {})
     # Replace the module's reference, not the shared ``subprocess`` module (#1123).
     monkeypatch.setattr(
-        claude_cli_models,
+        claude_cli,
         "subprocess",
         SimpleNamespace(run=fake_run, SubprocessError=subprocess.SubprocessError),
     )
 
     with pytest.raises(RuntimeError, match="model list unavailable"):
-        claude_cli_models.list_claude_cli_models()
+        claude_cli.list_claude_cli_models()
 
 
 @pytest.mark.parametrize("raw", ["High", " high "])
@@ -161,7 +165,7 @@ def test_build_llm_normalises_reasoning_effort(monkeypatch, raw) -> None:
     use_provider(monkeypatch)
     monkeypatch.setenv("LANGCHAIN_REASONING_EFFORT", raw)
 
-    assert llm.build_llm().reasoning_effort == "high"
+    assert llm.build_llm(policy=ToolPolicy.from_config(get_env_config())).reasoning_effort == "high"
 
 
 def test_build_llm_passes_reasoning_effort_through_bind_tools(monkeypatch) -> None:
@@ -170,7 +174,7 @@ def test_build_llm_passes_reasoning_effort_through_bind_tools(monkeypatch) -> No
     use_provider(monkeypatch)
     monkeypatch.setenv("LANGCHAIN_REASONING_EFFORT", "xhigh")
 
-    model = llm.build_llm()
+    model = llm.build_llm(policy=ToolPolicy.from_config(get_env_config()))
 
     assert model.reasoning_effort == "xhigh"
     assert model.bind_tools([tool("get_market_data")]).reasoning_effort == "xhigh"

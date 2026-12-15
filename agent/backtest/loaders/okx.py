@@ -21,13 +21,28 @@ Hardening (2026-07 local audit)
 
 from __future__ import annotations
 
+from src.data_gateway.reads import availability_probe
+from backtest.loaders._proxy import proxy_config as _okx_proxy_config
+from backtest.loaders.acquisition import remaining_timeout
+
 import logging
-import os
 import time
 from typing import Dict, List, Optional
 
 import pandas as pd
 import requests
+
+from backtest.loaders.acquisition import source_deadline
+from backtest.loaders.base import (
+    cached_loader_fetch,
+    check_budget,
+    label_intraday_bars,
+    positive_env_float,
+    positive_env_int,
+    retry_with_budget,
+    validate_date_range,
+)
+from backtest.loaders.registry import register
 
 logger = logging.getLogger(__name__)
 
@@ -46,15 +61,6 @@ _INTERVAL_MAP = {
     "1D": "1D",
 }
 
-from backtest.loaders.base import (
-    cached_loader_fetch,
-    check_budget,
-    positive_env_float,
-    positive_env_int,
-    retry_with_budget,
-    validate_date_range,
-)
-from backtest.loaders.registry import register
 
 BASE_URL = "https://www.okx.com/api/v5"
 CANDLES_PATH = f"{BASE_URL}/market/candles"
@@ -67,27 +73,6 @@ _RECENT_ONLY_DAYS = 400
 _OKX_TIMEOUT = positive_env_int("OKX_TIMEOUT_S", 20)
 _OKX_FETCH_BUDGET_S = positive_env_float("OKX_FETCH_BUDGET_S", 90.0)
 _OKX_PROBE_TIMEOUT = positive_env_int("OKX_PROBE_TIMEOUT_S", 8)
-
-
-def _first_proxy_env(*names: str) -> str:
-    for name in names:
-        value = os.getenv(name, "").strip()  # noqa: env-gate — system proxy vars
-        if value:
-            return value
-    return ""
-
-
-def _okx_proxy_config() -> dict[str, str]:
-    """Build requests proxies from conventional env vars (parity with CCXT)."""
-    all_proxy = _first_proxy_env("ALL_PROXY", "all_proxy")
-    http_proxy = _first_proxy_env("HTTP_PROXY", "http_proxy") or all_proxy
-    https_proxy = _first_proxy_env("HTTPS_PROXY", "https_proxy") or all_proxy or http_proxy
-    proxies: dict[str, str] = {}
-    if http_proxy:
-        proxies["http"] = http_proxy
-    if https_proxy:
-        proxies["https"] = https_proxy
-    return proxies
 
 
 def _okx_session() -> requests.Session:
@@ -106,6 +91,7 @@ class DataLoader:
     markets = {"crypto"}
     requires_auth = False
 
+    @availability_probe
     def is_available(self) -> bool:
         """Probe public candles with a short timeout (honours proxy env)."""
         try:
@@ -113,7 +99,7 @@ class DataLoader:
             resp = session.get(
                 CANDLES_PATH,
                 params={"instId": "BTC-USDT", "bar": "1D", "limit": "1"},
-                timeout=_OKX_PROBE_TIMEOUT,
+                timeout=remaining_timeout(_OKX_PROBE_TIMEOUT),
             )
             if resp.status_code != 200:
                 logger.warning("OKX probe HTTP %s", resp.status_code)
@@ -163,6 +149,7 @@ class DataLoader:
                 sorted(set(_INTERVAL_MAP.values())),
             )
             return {}
+        requested_interval = interval.strip()
         interval = mapped
 
         codes = [c.replace("/", "-").upper() for c in codes]
@@ -201,6 +188,10 @@ class DataLoader:
                         prefer_history=use_history,
                     ),
                 )
+                df = label_intraday_bars(
+                    df, source=self.name, code=symbol, interval=requested_interval,
+                    start_date=start_date, end_date=end_date,
+                )
                 if df is not None and not df.empty:
                     result[symbol] = df
             except Exception as exc:
@@ -236,6 +227,12 @@ class DataLoader:
             endpoints = [CANDLES_PATH, HISTORY_CANDLES_PATH]
 
         last_error: Exception | None = None
+        earliest: Optional[pd.DataFrame] = None
+        bar_width = pd.Timedelta({
+            "1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min",
+            "1H": "1h", "4H": "4h", "1D": "1d",
+        }.get(bar, "1d"))
+        requested_start = pd.Timestamp(start_ts, unit="ms")
         for endpoint in endpoints:
             try:
                 df = self._paginate(
@@ -248,7 +245,13 @@ class DataLoader:
                     max_pages,
                 )
                 if df is not None and not df.empty:
-                    return df
+                    if earliest is None or df.index.min() < earliest.index.min():
+                        earliest = df
+                    # Recent candles can be nonempty yet cover only their last
+                    # ~1,440 minute bars. Try history before accepting that tail.
+                    # One bar permits exchange alignment (daily bars are UTC+8).
+                    if df.index.min() < requested_start + bar_width:
+                        return df
             except Exception as exc:
                 last_error = exc
                 logger.warning(
@@ -258,6 +261,12 @@ class DataLoader:
                     exc,
                 )
 
+        if earliest is not None:
+            logger.warning(
+                "OKX partial start coverage for %s: requested %s, observed %s",
+                inst_id, requested_start, earliest.index.min(),
+            )
+            return earliest
         if last_error is not None:
             logger.warning("OKX empty/failed for %s: %s", inst_id, last_error)
         else:
@@ -277,6 +286,9 @@ class DataLoader:
         all_rows: list = []
         after = str(end_ts)
         deadline = time.monotonic() + _OKX_FETCH_BUDGET_S
+        inherited = source_deadline.get()
+        if inherited is not None:
+            deadline = min(deadline, inherited)
         label = f"OKX fetch for {inst_id} via {endpoint.rsplit('/', 1)[-1]}"
 
         for _ in range(max_pages):
@@ -289,10 +301,11 @@ class DataLoader:
             }
 
             def _do_request(params=params) -> dict:
+                check_budget(deadline, label)
                 resp = session.get(
                     endpoint,
                     params=params,
-                    timeout=_OKX_TIMEOUT,
+                    timeout=min(_OKX_TIMEOUT, max(0.001, deadline - time.monotonic())),
                 )
                 # Transient gateway / rate-limit → raise for retry_with_budget
                 if resp.status_code in {429, 500, 502, 503, 504}:

@@ -3,6 +3,8 @@
 import json
 from unittest.mock import patch
 
+import pytest
+
 from src.tools.sentiment_tool import (
     SentimentTool,
     _score_text,
@@ -25,8 +27,26 @@ class TestTokenize:
         assert "estimates" in tokens
         assert "!!!" not in " ".join(tokens)
 
+    def test_typographic_quotes_dashes_and_ellipsis(self):
+        # Headlines from news feeds use curly quotes, em/en dashes and "…";
+        # a lexicon word touching one of them must still be counted.
+        tokens = _tokenize("Analysts turn “bullish” ‘again’")
+        assert tokens == ["analysts", "turn", "bullish", "again"]
+        assert _tokenize("Shares surge—analysts upgrade") == [
+            "shares", "surge", "analysts", "upgrade"
+        ]
+        assert _tokenize("rally–then slump…") == ["rally", "then", "slump"]
+
+    def test_hyphenated_compounds_stay_dropped(self):
+        # "short-term" must not score as "short", nor "profit-taking" as "profit".
+        assert _tokenize("short-term profit-taking") == []
+
 
 class TestScoreText:
+    def test_curly_quoted_headline_is_not_neutral(self):
+        r = _score_text("Analysts turn “bullish” on chipmakers")
+        assert r == {"score": 1.0, "positive": 1, "negative": 0}
+
     def test_strongly_bullish(self):
         r = _score_text("profit surge growth rally record beat upgrade strong")
         assert r["score"] == 1.0
@@ -150,13 +170,26 @@ class TestSentimentTool:
             result = json.loads(tool.execute(mode="fear_greed_index"))
         assert result["ok"] is False
 
-    def test_fear_greed_missing_value(self):
+    @pytest.mark.parametrize("item", [
+        {"value_classification": "Neutral"},
+        {"value": "", "value_classification": "Neutral"},
+        {"value": None},
+        {"value": "101"},
+    ])
+    def test_fear_greed_missing_or_invalid_value_is_an_error_not_zero(self, item):
+        # 0 means extreme fear; a reading the API did not give must not become one.
         tool = SentimentTool()
-        mock_data = json.dumps({"data": [{"value_classification": "Neutral"}]}).encode()
+        mock_data = json.dumps({"data": [item]}).encode()
         with patch("urllib.request.urlopen", return_value=type("m", (), {"read": lambda s: mock_data, "__enter__": lambda s: s, "__exit__": lambda s,*a: None})()):
             result = json.loads(tool.execute(mode="fear_greed_index"))
-        assert result["ok"] is True
-        assert result["value"] == 0  # default int
+        assert result["ok"] is False
+
+    def test_fear_greed_string_value_parses(self):
+        tool = SentimentTool()
+        mock_data = json.dumps({"data": [{"value": "0", "value_classification": "Extreme Fear"}]}).encode()
+        with patch("urllib.request.urlopen", return_value=type("m", (), {"read": lambda s: mock_data, "__enter__": lambda s: s, "__exit__": lambda s,*a: None})()):
+            result = json.loads(tool.execute(mode="fear_greed_index"))
+        assert result["ok"] is True and result["value"] == 0
 
     def test_sentiment_unicode(self):
         """Non-ASCII text should not crash."""

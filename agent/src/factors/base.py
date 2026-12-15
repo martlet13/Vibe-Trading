@@ -497,3 +497,225 @@ def vwap(panel: dict[str, pd.DataFrame], market: Market | str) -> pd.DataFrame:
     if missing:
         raise KeyError(f"vwap({market.value}) requires panel keys {required}; missing {missing}")
     return (panel["open"] + panel["high"] + panel["low"] + panel["close"]) / 4.0
+
+
+def geometric_wma(frame: pd.DataFrame, window: int) -> pd.DataFrame:
+    """Compute the report's normalized 0.9**age weighted mean.
+
+    Args:
+        frame: Observations ordered oldest to newest.
+        window: Number of complete observations required.
+
+    Returns:
+        A same-shaped frame, with NaN during warmup and across missing windows.
+    """
+    weights = 0.9 ** np.arange(window - 1, -1, -1, dtype=float)
+    weights /= weights.sum()
+    return frame.rolling(window, min_periods=window).apply(lambda values: values @ weights, raw=True)
+
+
+def downside_beta(close: pd.DataFrame, benchmark: pd.DataFrame, samples: int = 252) -> pd.DataFrame:
+    """Regress stock returns on the last selected benchmark-down returns.
+
+    FILTER removes unselected observations; it never replaces them with zero.
+    An unobserved benchmark invalidates selection history. A selected missing
+    stock return remains missing until it leaves the selected-sample window.
+
+    Args:
+        close: Stock closes, one column per instrument.
+        benchmark: Aligned benchmark closes with the same shape.
+        samples: Required number of selected observations.
+
+    Returns:
+        OLS slopes with an intercept, NaN until the selected window is complete.
+    """
+    stock_returns = close.pct_change(fill_method=None)
+    benchmark_returns = benchmark.pct_change(fill_method=None)
+    output = pd.DataFrame(np.nan, index=close.index, columns=close.columns)
+    for col in range(close.shape[1]):
+        selected = []
+        values = []
+        for x, y in zip(benchmark_returns.iloc[:, col], stock_returns.iloc[:, col]):
+            if not np.isfinite(x):
+                selected.clear()
+                values.append(np.nan)
+                continue
+            if x < 0:
+                selected.append((x, y))
+                if len(selected) > samples:
+                    selected.pop(0)
+            if len(selected) != samples:
+                values.append(np.nan)
+                continue
+            pairs = np.asarray(selected)
+            centered = pairs - pairs.mean(axis=0)
+            variance = centered[:, 0] @ centered[:, 0]
+            value = (centered[:, 0] @ centered[:, 1]) / variance if variance > 0 and np.isfinite(pairs).all() else np.nan
+            values.append(value)
+        output.iloc[:, col] = values
+    return output
+
+
+def factor_residuals(returns: pd.DataFrame, factors: list[pd.DataFrame], window: int = 60) -> pd.DataFrame:
+    """Return each trailing multifactor OLS fit's current residual.
+
+    Args:
+        returns: Dependent returns.
+        factors: Aligned factor-return frames.
+        window: Complete trailing observations, including the current bar.
+
+    Returns:
+        Current residuals; singular or missing fits remain NaN.
+    """
+    output = pd.DataFrame(np.nan, index=returns.index, columns=returns.columns)
+    for col in range(returns.shape[1]):
+        y = returns.iloc[:, col].to_numpy(dtype=float)
+        x = np.column_stack([np.ones(len(y)), *[factor.iloc[:, col].to_numpy(dtype=float) for factor in factors]])
+        for end in range(window, len(y) + 1):
+            observed_x, observed_y = x[end - window:end], y[end - window:end]
+            if not np.isfinite(observed_x).all() or not np.isfinite(observed_y).all():
+                continue
+            coefficients, _, rank, _ = np.linalg.lstsq(observed_x, observed_y, rcond=None)
+            if rank == x.shape[1]:
+                output.iloc[end - 1, col] = observed_y[-1] - observed_x[-1] @ coefficients
+    return output
+
+
+def ind_neutralize(x: pd.DataFrame, panel: dict) -> pd.DataFrame:
+    """Industry/sector neutralize: subtract the row-wise sector group mean.
+
+    If panel has a 'sector' DataFrame (same shape as close), subtract the
+    per-sector cross-sectional mean per row. If absent, degrade to global
+    cross-sectional demean (subtract row mean). This is a degraded fallback
+    relative to the paper's industry/subindustry neutralization.
+
+    Args:
+        x: Wide input panel.
+        panel: Input data with optional aligned sector labels.
+
+    Returns:
+        Sector-relative values on the original axes.
+    """
+    sector_df = panel.get("sector")
+    if sector_df is None:
+        row_mean = x.mean(axis=1, skipna=True)
+        return x.sub(row_mean, axis=0)
+    # Per-row group demean. Iterate rows; numpy-fast enough for small panels.
+    arr = x.to_numpy(dtype=np.float64, na_value=np.nan).copy()
+    sec_arr = sector_df.to_numpy()
+    n_rows = arr.shape[0]
+    for i in range(n_rows):
+        row = arr[i]
+        sec_row = sec_arr[i]
+        for tag in pd.unique(sec_row):
+            mask = sec_row == tag
+            vals = row[mask]
+            finite = vals[~np.isnan(vals)]
+            if finite.size == 0:
+                continue
+            mean = finite.mean()
+            row[mask] = vals - mean
+        arr[i] = row
+    return pd.DataFrame(arr, index=x.index, columns=x.columns)
+
+
+def where_ternary(cond, a, b):
+    """Vectorised ternary `(cond ? a : b)` returning a DataFrame.
+
+    Args:
+        cond: Boolean selection mask. Callers mask missing inputs separately.
+        a: Scalar or panel for true cells.
+        b: Scalar or panel for false cells.
+
+    Returns:
+        Selected values with non-finite results replaced by NaN.
+    """
+    if isinstance(a, (int, float)):
+        a_arr = np.full_like(cond.to_numpy(dtype=np.float64), float(a))
+    else:
+        a_arr = a.to_numpy(dtype=np.float64, na_value=np.nan)
+    if isinstance(b, (int, float)):
+        b_arr = np.full_like(cond.to_numpy(dtype=np.float64), float(b))
+    else:
+        b_arr = b.to_numpy(dtype=np.float64, na_value=np.nan)
+    cond_arr = cond.to_numpy(dtype=bool, na_value=False) if hasattr(cond, "to_numpy") else np.asarray(cond, dtype=bool)
+    out = np.where(cond_arr, a_arr, b_arr)
+    out = np.where(np.isfinite(out), out, np.nan)
+    idx = cond.index if hasattr(cond, "index") else a.index
+    cols = cond.columns if hasattr(cond, "columns") else a.columns
+    return pd.DataFrame(out, index=idx, columns=cols)
+
+
+def rolling_sum(df: pd.DataFrame, n: int) -> pd.DataFrame:
+    """Compute a rolling sum.
+
+    Args:
+        df: Wide input panel.
+        n: Window length in rows.
+
+    Returns:
+        Per-column sum with NaN for incomplete windows.
+    """
+    return df.rolling(window=n, min_periods=n).sum()
+
+
+def delay(df: pd.DataFrame, n: int) -> pd.DataFrame:
+    """Lag observations by a positive number of rows.
+
+    Args:
+        df: Wide input panel.
+        n: Number of prior rows.
+
+    Returns:
+        The lagged panel.
+
+    Raises:
+        ValueError: The lag is not positive.
+    """
+    if n < 1:
+        raise ValueError("delay requires n >= 1 (lookahead ban)")
+    return df.shift(n)
+
+
+def make_one(ref: pd.DataFrame) -> pd.DataFrame:
+    """Build a constant panel.
+
+    Args:
+        ref: Panel providing the axes.
+
+    Returns:
+        A panel of ones with the same index and columns.
+    """
+    return pd.DataFrame(1.0, index=ref.index, columns=ref.columns)
+
+
+def rolling_prod(df: pd.DataFrame, n: int) -> pd.DataFrame:
+    """Compute a rolling product.
+
+    Args:
+        df: Wide input panel.
+        n: Window length in rows.
+
+    Returns:
+        Per-column product with NaN for incomplete windows.
+    """
+    return df.rolling(window=n, min_periods=n).apply(np.prod, raw=True)
+
+
+def benchmark_close(panel: dict) -> pd.DataFrame:
+    """Resolve benchmark closes for GTJA factors.
+
+    Args:
+        panel: Wide closing prices and an optional benchmark.
+
+    Returns:
+        Supplied benchmark or the row mean broadcast over the input symbols.
+    """
+    if "benchmark_close" in panel:
+        return panel["benchmark_close"]
+    c = panel["close"]
+    return pd.DataFrame(
+        np.tile(c.mean(axis=1).to_numpy().reshape(-1, 1), (1, c.shape[1])),
+        index=c.index,
+        columns=c.columns,
+    )

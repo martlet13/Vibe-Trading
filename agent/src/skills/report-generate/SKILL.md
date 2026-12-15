@@ -1,6 +1,6 @@
 ---
 name: report-generate
-description: Professional financial research report generation — standard structure (summary / views / main body / risks / recommendation), Markdown formatting standards, rating system, and terminology guide.
+description: "Research report structure and style: summary, views, body, risks, rating, Markdown and terminology. Use when the user wants a written research report."
 category: tool
 ---
 
@@ -24,6 +24,13 @@ error instead of claiming the PDF was created. Do not write HTML or base64 data
 as the content of a `.pdf` file.
 
 ## Report Types and Structure
+
+### Preserve evidence when formatting numbers
+
+Cite the source and reporting period in ordinary prose. Preserve currency and
+units when rounding: USD 96,221,000,000 can be written as USD 96.22 billion.
+Distinguish observations, calculated results, and proposed scenarios. Explain
+missing inputs; do not invent them. No hidden numeric declaration is required.
 
 ### Type Classification
 

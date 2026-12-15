@@ -1,7 +1,8 @@
 ---
 name: management-deep-dive
 category: analysis
-description: "Deep management assessment — the 'buying a stock is buying a person' layer. For a company or a named executive, evaluate integrity (promise-vs-delivery tracking, crisis behavior, stakeholder treatment), ability (strategic foresight, execution, capital-allocation record) and governance (equity structure, compensation, related-party deals). Outputs a weighted score across integrity / ability / capital-allocation / governance plus Duan Yongping's 3-question verdict ('would you hand this person your money for 10 years'). Use when standard research leaves management quality uncertain, or when management IS the investment thesis."
+tools: [web_search, get_stock_profile, get_sec_filings, get_stock_news, get_financial_statements, run_desk]
+description: "Management quality: integrity record, capital allocation and governance, with a weighted score. Use when management quality is uncertain or is the thesis itself."
 ---
 
 # Management Deep Dive: Buying a Stock Is Buying a Person
@@ -34,7 +35,7 @@ Use `web_search` / `get_stock_profile` / `get_sec_filings`:
 
 **Distinguish "who decides" from "whose name is on the title"** — some founders remain the soul even after stepping down.
 
-Then gather four data categories (sequentially via `web_search` + `get_stock_news` + `get_financial_statements` + `get_sec_filings`, or `run_swarm`): ① CEO public statements and prediction record; ② capital-allocation decisions (M&A / buybacks / dividends / new business); ③ governance and compensation; ④ side validation (employee / customer / industry reputation).
+Then gather four data categories (sequentially via `web_search` + `get_stock_news` + `get_financial_statements` + `get_sec_filings`, or through Desk (formerly Swarm) via `run_desk`): ① CEO public statements and prediction record; ② capital-allocation decisions (M&A / buybacks / dividends / new business); ③ governance and compensation; ④ side validation (employee / customer / industry reputation).
 
 ## Step 2: CEO Circle of Competence
 

@@ -22,6 +22,8 @@ from typing import Any
 
 from backtest.loaders.eastmoney_client import datacenter_rejection, get_json, resolve_secid
 from src.agent.tools import BaseTool
+from src.data_gateway.reads import public_data_read
+from src.tools.report_cells import optional_float as _to_float
 from src.tools.trade_journal_parsers import _qualify_a_share
 
 logger = logging.getLogger(__name__)
@@ -110,23 +112,6 @@ def _date_filter(code: str, start: date, end: date) -> str:
     )
 
 
-def _to_float(value: Any) -> float | None:
-    """Best-effort float coercion that maps blanks/None to ``None``.
-
-    Args:
-        value: Raw report cell value.
-
-    Returns:
-        The float value, or ``None`` when the cell is empty or non-numeric.
-    """
-    if value is None or value == "":
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def _normalize_record(raw: dict[str, Any]) -> dict[str, Any]:
     """Project one raw report row onto our stable, English-keyed shape.
 
@@ -176,12 +161,13 @@ class BlockTradesTool(BaseTool):
 
     name = "get_block_trades"
     description = (
-        "Fetch recent A-share block trades (大宗交易) for one symbol from the "
-        "Eastmoney datacenter: per-deal price, volume, amount, the "
-        "premium/discount versus that day's close, and the buyer/seller broker "
-        "seats (营业部). Markets: China A-share only (.SH/.SZ/.BJ). Read-only. "
+        "Fetch recent A-share block trades (negotiated large-lot deals) for one symbol "
+        "from the Eastmoney datacenter: per-deal price, volume, amount, the "
+        "premium/discount versus that day's close, and the buyer/seller brokerage "
+        "branch seats. Markets: China A-share only (.SH/.SZ/.BJ). Read-only. "
         'Example: get_block_trades(code="600519.SH", days=30).'
     )
+    catalog_summary = "Fetch recent A-share block trades (price, premium, volume, buyer/seller seats) for one symbol."
     parameters = {
         "type": "object",
         "properties": {
@@ -204,6 +190,7 @@ class BlockTradesTool(BaseTool):
         "required": ["code"],
     }
 
+    @public_data_read()
     def execute(self, **kwargs: Any) -> str:
         """Look up block trades for one symbol and return a JSON envelope.
 

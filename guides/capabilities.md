@@ -2,18 +2,17 @@
 
 ## 📡 Data Sources & Smart Fallback
 
-The `get_market_data` tool supports **28 market-data sources**. With `source: "auto"`, it infers the market from the symbol and tries that market’s configured chain. Some sources require credentials, a local terminal or your own files.
+The `get_market_data` tool supports **25 market-data sources**. With `source: "auto"`, it infers the market from the symbol and tries that market’s configured chain. Some sources require credentials, a local terminal or your own files.
 
 | Source | Markets | Auth | Role |
 |--------|---------|------|------|
 | `tencent` | A-share + HK | none | first public source in the default A-share and HK chains |
-| `mootdx` | A-share (explicit-only) | none | retired from the default chain 2026-10: TDX servers stopped answering the client protocol it speaks (#1729) |
 | `eastmoney` | A / US / HK | none | OHLCV + deep fundamentals & flow tools (throttled) |
 | `baostock` · `akshare` | A (+ US/HK/futures/macro/fx) | none | free fallbacks |
 | `tushare` | A / HK equities, mainland indices and listed funds | token | daily bars |
 | `gildata` | A / HK / CN index | `GILDATA_TOKEN` + `market_quotes` | Market quotes (explicit Gildata requests only) · `source="gildata"` |
 | `yahoo` | US / HK / Canada / UK | none | direct chart/quotes/options; TSX `.TO` / TSXV `.V`; LSE `.L` with declared-currency normalization |
-| `sina` · `stooq` | US | none | K-line to 1984 · EOD CSV |
+| `sina` | US | none | K-line to 1984 |
 | `yfinance` | US / HK / Canada / UK | none | wrapper; TSX `.TO` / TSXV `.V`; LSE `.L` under the same GBP/GBp contract |
 | `longbridge` | US / HK | App Key + App Secret + Access Token | optional historical OHLCV source; install the optional SDK |
 | `finnhub` · `alphavantage` · `tiingo` · `fmp` | US | key | optional providers |
@@ -21,7 +20,6 @@ The `get_market_data` tool supports **28 market-data sources**. With `source: "a
 | `okx` · `ccxt` · `binance` | crypto | none | OKX + 100+ exchanges + Binance historical / USD-M perps |
 | `futu` | HK / A | OpenD | optional local FutuOpenD |
 | `mt5` | forex / metals | MT5 terminal | MetaTrader 5 (Exness-style) forex / metal bars, 1m–1D |
-| `tickerall` | forex / metals | key + account (read-only) | same broker MT5 feed, **hosted** — no local terminal, any OS (explicit-only, never in auto fallback) |
 | `pykrx` | Korea (KRX: KOSPI/KOSDAQ) | none | daily KOSPI / KOSDAQ bars for `.KS` / `.KQ` (optional `krx` extra) |
 | `india_broker` | India (NSE/BSE) | broker login | read-only Zerodha / Shoonya / Dhan bars for `.NS` / `.BO` (fallback-chain tail) |
 | `b3_cotahist` | Brazil (B3) | none | official daily B3 cash/odd-lot bars (raw, BRL) from the local store populated by `python -m src.br_data sync`; offline fallback for `.SA` |
@@ -32,8 +30,8 @@ configured `date_format`; an explicitly mapped date column takes precedence.
 
 **Fallback chains (by IP-ban risk):**
 
-- **A-share** → `tencent` · `eastmoney` · `baostock` · `akshare` · `tushare` · `local`
-- **US** → `yahoo` · `stooq` · `sina` · `eastmoney` · `yfinance` · `tiingo` · `fmp` · `finnhub` · `alphavantage` · `longbridge` · `akshare` · `local`
+- **A-share** → `tencent` · `eastmoney` · `baostock` · `yahoo` · `akshare` · `tushare` · `local`
+- **US** → `yahoo` · `sina` · `eastmoney` · `yfinance` · `tiingo` · `fmp` · `finnhub` · `alphavantage` · `longbridge` · `akshare` · `local`
 - **HK** → `tencent` · `eastmoney` · `yahoo` · `futu` · `akshare` · `yfinance` · `tushare` · `longbridge` · `local`
 - **India (NSE/BSE)** → `yahoo` · `yfinance` · `india_broker` · `local`
 - **Brazil (B3 `.SA`)** → `yahoo` · `yfinance` · `b3_cotahist` · `local`
@@ -61,11 +59,6 @@ For uv tool users, `--force` rebuilds the existing tool environment. Keep any
 extras you already use when adding `ashare` (for example,
 `"vibe-trading-ai[ashare,deepseek]"`) and repeat any existing `--with` arguments
 in that command.
-
-`mootdx` is not included in the base install or the `ashare` extra. Its legacy
-loader is explicit-only and retired from automatic fallback; installing its
-SDK does not guarantee compatibility with the TDX server protocol. A missing
-`mootdx` import is expected with the base install.
 
 Automatic fallback skips unavailable loaders. If an Eastmoney-backed request is
 throttled, select `source: "auto"` or an available alternative such as
@@ -125,31 +118,30 @@ Each Gildata feature requires a token and a separate opt-in under Settings → D
 Detailed inventories are folded below to keep the main README scannable. Open them when you want to inspect the available building blocks.
 
 <details>
-<summary><b>Finance Skill Library</b> <sub>91 skills across 9 categories</sub></summary>
+<summary><b>Finance Skill Library</b> <sub>88 skills across 9 categories</sub></summary>
 
-- 📊 91 specialized finance skills organized into 9 categories
+- 📊 88 specialized finance skills organized into 9 categories
 - 🌐 Complete coverage from traditional markets to crypto & DeFi
 - 🔬 Comprehensive capabilities spanning data sourcing to quantitative research
 
 | Category | Skills | Examples |
 |----------|--------|----------|
-| Data Source | 9 | `data-routing`, `tushare`, `yfinance`, `okx-market`, `akshare`, `mootdx`, `ccxt`, `eastmoney`, `sec-edgar` |
-| Strategy | 20 | `strategy-generate`, `cross-market-strategy`, `technical-basic`, `candlestick`, `ichimoku`, `elliott-wave`, `smc`, `multi-factor`, `ml-strategy` |
-| Analysis | 24 | `factor-research`, `correlation-regime`, `macro-analysis`, `global-macro`, `valuation-model`, `investor-lenses`, `credit-analysis`, `dividend-analysis` |
+| Data Source | 7 | `data-routing`, `tushare`, `yfinance`, `okx-market`, `akshare`, `ccxt`, `eastmoney` |
+| Strategy | 21 | `strategy-generate`, `cross-market-strategy`, `technical-basic`, `candlestick`, `ichimoku`, `elliott-wave`, `smc`, `multi-factor`, `ml-strategy` |
+| Analysis | 23 | `factor-research`, `correlation-regime`, `global-macro`, `earnings-revision`, `valuation-model`, `investor-lenses`, `credit-analysis`, `dividend-analysis` |
 | Asset Class | 9 | `options-strategy`, `options-advanced`, `convertible-bond`, `etf-analysis`, `asset-allocation`, `sector-rotation` |
-| Crypto | 7 | `perp-funding-basis`, `liquidation-heatmap`, `stablecoin-flow`, `defi-yield`, `onchain-analysis` |
+| Crypto | 6 | `crypto-derivatives`, `liquidation-heatmap`, `stablecoin-flow`, `defi-yield`, `onchain-analysis` |
 | Flow | 8 | `hk-connect-flow`, `us-etf-flow`, `edgar-sec-filings`, `financial-statement`, `adr-hshare` |
-| Tool | 10 | `backtest-diagnose`, `report-generate`, `pine-script`, `doc-reader`, `web-reader`, `vnpy-export`, `trade-journal` |
-| Research | 3 | `alpha-zoo`, `strategy-dev-manager`, `strategy-discovery` |
+| Tool | 11 | `backtest-diagnose`, `report-generate`, `pine-script`, `doc-reader`, `web-reader`, `vnpy-export`, `trade-journal` |
+| Research | 2 | `alpha-zoo`, `research-projects` |
 | Risk Analysis | 1 | `ashare-pre-st-filter` |
 
 The read-only `report_audit` tool preserves signed financial values in Markdown
 tables and `label: value` lines, so losses are checked as losses rather than profits.
-Backtest reports ground their figures in the engine's own output for that call.
-For list results, equivalent references such as `data.positions[0].contribution_pct`
-and `data.positions.0.contribution_pct` select the same element; an explicit index
-cannot borrow another element's value. Correction hints suggest exact references
-without treating the suggestion itself as evidence.
+Since 0.1.20 an answer is not checked, rewritten or redacted figure by figure
+before it reaches you; the figure checks run only as offline diagnostics
+(`agent/evals/grounding`). Tool calls are still checked against the instruments
+the run has resolved.
 
 </details>
 
@@ -200,9 +192,9 @@ run from a clone (`pip install -e .`).
 </details>
 
 <details>
-<summary><b>Broker Connectors</b> <sub>20 brokers — read + paper, bounded-live where supported</sub></summary>
+<summary><b>Broker Connectors</b> <sub>21 brokers — read + paper, bounded-live where supported</sub></summary>
 
-Connector-first profiles. Most do read + paper-account order placement — IBKR is read-only, Robinhood is live-only (no paper account), Scalable Capital is read-only (no paper account exists at all), mStock (India) is read-only live over its Type B REST API (no paper account), and Trading 212 and Toss Securities refuse order placement entirely, paper included; live order placement is bounded by a user-defined mandate (symbol allowlist, order-size / exposure caps, daily trade cap, instant kill switch) and never holds funds — the broker executes. Order-placing tools stay off MCP (agent + CLI only). Research / backtest paths are structurally barred from any live endpoint.
+Connector-first profiles. Most do read + paper-account order placement — IBKR is read-only, Robinhood is live-only (no paper account), Scalable Capital is read-only (no paper account exists at all), mStock (India) is read-only live over its Type B REST API (no paper account), OpenAlgo (a self-hosted gateway to Indian brokers) is read-only and labels each book as analyzer sandbox or live, and Trading 212 and Toss Securities refuse order placement entirely, paper included; live order placement is bounded by a user-defined mandate (symbol allowlist, order-size / exposure caps, daily trade cap, instant kill switch) and never holds funds — the broker executes. Order-placing tools stay off MCP (agent + CLI only). Research / backtest paths are structurally barred from any live endpoint.
 
 | Broker | Markets | Capabilities |
 |--------|---------|--------------|
@@ -210,6 +202,7 @@ Connector-first profiles. Most do read + paper-account order placement — IBKR 
 | **Robinhood** | US | Agentic MCP (desktop OAuth) — equity read + bounded live; options order placement is not supported |
 | **Scalable Capital** | DE / EU | Agentic MCP (desktop OAuth) — fully read-only; no paper account exists |
 | **mStock** | India (NSE/BSE) | Separate holdings/net-position reads; no portfolio aggregation or orders |
+| **OpenAlgo** | India (NSE/BSE/NFO/MCX) | Self-hosted REST gateway — read-only funds, holdings, positions, orders, trades, quotes and history with analyzer/live provenance; no portfolio aggregation or orders |
 | **Tiger** | US / HK / A | read + paper + bounded live |
 | **Alpaca** | US | read + paper + bounded live (+ TAP credential-isolation mode) |
 | **OKX** · **Binance** · **Bybit** | crypto | read + paper + bounded live; Binance and Bybit also USDT perpetuals (isolated margin, 1-5x, stop-loss and take-profit required on every position) |
@@ -225,9 +218,9 @@ Paper-vs-live is a **structural per-broker runtime guard** (account-id format, h
 </details>
 
 <details>
-<summary><b>Preset Trading Teams</b> <sub>30 swarm presets</sub></summary>
+<summary><b>Desk (formerly swarm)</b> <sub>31 presets</sub></summary>
 
-- 🏢 30 ready-to-use agent teams
+- 🏢 31 ready-to-use Desk workflows
 - ⚡ Pre-configured finance workflows
 - 🎯 Investment, trading & risk management presets
 
@@ -243,11 +236,9 @@ Paper-vs-live is a **structural per-broker runtime guard** (account-id format, h
 | `risk_committee` | Drawdown + tail risk + regime review → sign-off |
 | `global_allocation_committee` | A-shares + crypto + HK/US → cross-market allocation |
 
-<sub>Plus 20+ additional specialist presets — run vibe-trading --swarm-presets to explore all.
-Bring your own: drop preset YAMLs into <code>~/.vibe-trading/swarm/presets/</code> — they are listed
-alongside the bundled roster (same-name files override it, like user skills) and survive upgrades.
+Run `vibe-trading desk presets` to list the Desk templates. Desk can import saved YAML presets from `~/.vibe-trading/swarm/presets/`.
 
-</sub>
+Use `vibe-trading desk retry RUN_ID --resume` to reuse verified completed work. Older Swarm runs remain readable. Resuming an archive requires its original agents, tasks and usable checkpoints. See [Desk workflows](research.md#desk-workflows).
 
 </details>
 
@@ -273,7 +264,7 @@ Run `vibe-trading alpha list` to browse, `vibe-trading alpha show <id>` for form
 </details>
 
 <details>
-<summary><b>Backtest Engines</b> <sub>12 engines + options portfolio, cross-market composite</sub></summary>
+<summary><b>Backtest Engines</b> <sub>13 engines + options portfolio, cross-market composite</sub></summary>
 
 | Engine | Market | Notes |
 |--------|--------|-------|
@@ -284,13 +275,18 @@ Run `vibe-trading alpha list` to browse, `vibe-trading alpha show <id>` for form
 | **VietnamEquity** | Vietnam (HOSE) | long-only, T+2 settlement hold, ±7% band on the 10/50/100-VND tick grid, 100-share lots, 0.1% sell-side tax |
 | **BrazilEquity** | Brazil (B3) | BRL, B3 trading + settlement fees, configurable broker fee, 1- or 100-share lots, R$0.01 tick, shorting allowed |
 | **ArgentinaEquity** | Argentina (BYMA) | ARS, long-only; T+2 → T+1 (2024-05-27), settlement approximated from observed sessions; same-session sale netting; declared CEDEAR ratios and credit dates; explicit tick table/panel (`ar_tick_table`) or per-instrument tick |
+| **TaiwanEquity** | Taiwan (TWSE/TPEx) | long-only, no settlement hold, ±10% band on the tick grid, 1000-share lots, 0.1425% brokerage + 0.3% sell-side tax (0.1% for ETFs) |
 | **Crypto** | crypto spot / USD-M perps | funding settlements, execution/mark split |
 | **ChinaFutures** · **GlobalFutures** | futures | margin, contract multipliers |
-| **Forex** | FX / metals | via the `mt5` loader (local terminal) or the hosted `tickerall` loader (no terminal, any OS) |
+| **Forex** | FX / metals | via the `mt5` loader (local terminal) |
 | **Composite** | cross-market | one shared capital pool across markets (`source="auto"`) |
 | **options_portfolio** | options | multi-leg, Greeks, payoff/scenario |
 
+KRX, TWSE/TPEx and HOSE backtests reject intraday intervals because their execution rules require a daily price reference. Intraday market data is available separately from loaders that support it.
+
 Benchmark selection honors `.SH`, `.SZ`, and `.BJ` A-share suffixes, plus Yahoo's `.SS` spelling for Shanghai, independently of the chosen loader, including offline local sources.
+
+The engine's trading rules come from each code's market, so a backtest code must name one: a suffix listed above (`.SH`, `.US`, `.HK`, `.L`, `.TO`, `.NS`, `.KS`, `.SA`, `.BA`, `.VN`, …), a bare US ticker, a crypto or FX pair, an index (`^GSPC`), a futures contract, or a mainland code written as six bare digits or with `.SS`. A code no market rule recognises, `local:` datasets included, is refused before any data is fetched instead of running on another market's rules.
 
 Bars: 1m / 5m / 15m / 30m / 1H / 4H / 1D, plus weekly / monthly (1W / 1M, built from daily bars). 15 metrics + benchmark comparison, **5 portfolio optimizers** (equal-volatility / risk-parity / mean-variance / max-diversification / turnover-aware), and 3 validation tools (Monte Carlo / Bootstrap / Walk-Forward).
 
@@ -308,8 +304,13 @@ The turnover-aware optimizer measures allocation changes in signed position
 space: reversing a 50% long to a 50% short contributes 0.5 turnover, including
 both the close and the reopen. Its penalty and recorded allocation turnover
 include these reversals; execution-derived turnover remains a separate metric.
-Local data date ranges include the entire UTC end day, including subsecond
-timestamps; bars at the following midnight are excluded before aggregation.
+Local data date ranges include the entire end day. The default
+`timestamp_basis: utc` uses UTC timestamps, including subsecond timestamps.
+For a source with one bar per exchange session and dates written in the
+exchange timezone, set `timestamp_basis: session_date` on that source in
+`~/.vibe-trading/data-bridge/config.yaml`. For example, a daily bar labeled
+`2024-03-11 00:00:00+08:00` belongs to March 11 in this mode. Use a local date
+column when the database already returns timestamps converted to UTC.
 
 The shared backtest market classifier recognizes `BTC/USD`, `ETH/USD`,
 `BNB/USD`, `SOL/USD`, `ADA/USD`, and `DOGE/USD` as crypto. Fiat pairs such as
@@ -318,7 +319,7 @@ The shared backtest market classifier recognizes `BTC/USD`, `ETH/USD`,
 </details>
 
 <details>
-<summary><b>Quant Library</b> <sub>310 tested functions across 25 modules, callable from every transport</sub></summary>
+<summary><b>Quant Library</b> <sub>313 public exports across 26 modules, with read-only functions callable from every transport</sub></summary>
 
 `src/quantlib` holds one tested implementation of each piece of finance math the
 agent needs. Skills **import** these rather than carrying formulas inside
@@ -339,14 +340,12 @@ that is a bug, not a pattern.
 | `combination` | Optional walk-forward IC/ICIR-weighted composite of several factor panels, with per-factor and composite diagnostics; a caller-supplied weight table handles any other method. [Workflow and checklist](../agent/src/skills/factor-research/references/combination.md). |
 | `multipletesting` · `crossvalidation` | Deflated significance, purged CV; purged walk-forward splits omit folds with no training observations left after purging; Sharpe significance summaries reject non-finite inputs by name. |
 | `impact` | Market-impact models |
-| `volatility` | Heston (1993) stochastic-volatility pricing; Heston pricing requires finite inputs and a positive integration limit; invalid inputs return a domain error. |
+| `volatility` | Heston pricing, bounded IV-grid interpolation, and observed-slice European call model-price diagnostics for vertical spread bounds and butterfly convexity. Diagnostics expose coverage and numerical limits, not an arbitrage-free certificate. |
 | `portfolio` | Hierarchical Risk Parity allocation |
 | `copula` | Gaussian and Archimedean copulas |
 | `microstructure` | VPIN, Roll spread, Amihud illiquidity, Kyle's lambda |
 
-The read-only `quantlib_call` tool reaches all of it through one contract, so the
-finance math works on the CLI, the Web UI, the REST API and MCP — including
-deployments where `bash` is gated off. It is
+The read-only `quantlib_call` tool exposes 237 callable exports through one contract on the CLI, the Web UI, the REST API and MCP, including deployments where `bash` is gated off. The library inventory above also includes file exporters that this read-only tool deliberately refuses. It is
 structurally not a shell — module allowlist, `__all__`-only dispatch, `export_*`
 refused. Econometrics needs the `stats` extra
 (`pip install "vibe-trading-ai[stats]"`); those functions lazy-import and tell
@@ -415,28 +414,37 @@ in either.
 Vibe-Trading/
 ├── agent/                          # Backend (Python)
 │   ├── cli/                        # CLI package — interactive TUI + subcommands
-│   ├── api_server.py               # FastAPI server — runs, sessions, upload, swarm, SSE
-│   ├── mcp_server.py               # MCP server — 82 tools for OpenClaw / Claude Desktop
+│   ├── api_server.py               # FastAPI server — runs, sessions, upload, Desk, SSE
+│   ├── mcp_server.py               # MCP server — 77 tools for OpenClaw / Claude Desktop
 │   │
 │   ├── src/
 │   │   ├── agent/                  # ReAct agent core
 │   │   │   ├── loop.py             #   5-layer compression + read/write tool batching
 │   │   │   ├── context.py          #   system prompt + auto-recall from persistent memory
-│   │   │   ├── skills.py           #   skill loader (91 bundled + user-created via CRUD)
+│   │   │   ├── skills.py           #   skill loader (88 bundled + user-created via CRUD)
 │   │   │   ├── tools.py            #   tool base class + registry
 │   │   │   ├── memory.py           #   lightweight workspace state per run
 │   │   │   ├── frontmatter.py      #   shared YAML frontmatter parser
 │   │   │   └── trace.py            #   execution trace writer
 │   │   │
-│   │   ├── memory/                 # Cross-session persistent memory
-│   │   │   └── persistent.py       #   file-based memory (~/.vibe-trading/memory/)
+│   │   ├── memory/                 # Cross-session memory (~/.vibe-trading/memory/)
+│   │   │   ├── store.py            #   USER.md profile, notes, generated index
+│   │   │   ├── theses.py           #   investment theses + fixed-horizon reviews
+│   │   │   ├── journal.py          #   one line per finished turn
+│   │   │   └── recall.py           #   what each turn sees from memory
 │   │   │
-│   │   ├── tools/                  # 121 auto-discovered agent tools
+│   │   ├── projects/               # Research projects (~/.vibe-trading/projects/)
+│   │   │   ├── store.py            #   projects, ideas, versioned notes and links as files
+│   │   │   ├── catalog.py          #   evidence-gated idea + Alpha Zoo search
+│   │   │   ├── decay_scan.py       #   decay scan over active / monitoring ideas
+│   │   │   └── importer.py         #   one-time import of the pre-#2518 research stores
+│   │   │
+│   │   ├── tools/                  # 105 auto-discovered agent tools
 │   │   │   ├── backtest_tool.py    #   run backtests
-│   │   │   ├── remember_tool.py    #   cross-session memory (save/recall/forget)
+│   │   │   ├── remember_tool.py    #   memory: save/recall/forget notes, open/review theses
 │   │   │   ├── skill_writer_tool.py #  skill CRUD (save/patch/delete/file)
 │   │   │   ├── session_search_tool.py # FTS5 cross-session search
-│   │   │   ├── swarm_tool.py       #   launch swarm teams
+│   │   │   ├── desk_tool.py       #   launch Desk workflows
 │   │   │   ├── web_search_tool.py  #   DuckDuckGo web search
 │   │   │   └── ...                 #   bash, file I/O, factor analysis, options, alpha browser + bench, etc.
 │   │   │
@@ -449,15 +457,15 @@ Vibe-Trading/
 │   │   ├── api/                    # FastAPI route modules
 │   │   │   └── alpha_routes.py     #   /alpha/list, /alpha/{id}, /alpha/bench, SSE stream
 │   │   │
-│   │   ├── skills/                 # 91 finance skills in 9 categories (SKILL.md each)
-│   │   ├── swarm/                  # Swarm DAG execution engine
-│   │   │   └── presets/            #   30 swarm preset YAML definitions
+│   │   ├── skills/                 # 88 finance skills in 9 categories (SKILL.md each)
+│   │   ├── desk/                   # Desk research workflows
+│   │   │   └── templates/          #   31 Desk templates
 │   │   ├── session/                # Multi-turn chat + FTS5 session search
 │   │   └── providers/              # LLM provider abstraction
 │   │
 │   └── backtest/                   # Backtest engines
-│       ├── engines/                #   11 engines + composite cross-market engine + options_portfolio
-│       ├── loaders/                #   28 sources: tushare, okx, nobitex, wallex, binance, yfinance, akshare, baostock, tencent, mootdx, ccxt, futu, pykrx, local, eastmoney, sina, stooq, yahoo, finnhub, alphavantage, tiingo, fmp, longbridge, mt5, india_broker, tickerall, gildata, b3_cotahist
+│       ├── engines/                #   12 engines + composite cross-market engine + options_portfolio
+│       ├── loaders/                #   25 sources: tushare, okx, nobitex, wallex, binance, yfinance, akshare, baostock, tencent, ccxt, futu, pykrx, local, eastmoney, sina, yahoo, finnhub, alphavantage, tiingo, fmp, longbridge, mt5, india_broker, gildata, b3_cotahist
 │       │   ├── base.py             #   DataLoader Protocol
 │       │   └── registry.py         #   Registry + auto-fallback chains
 │       └── optimizers/             #   MVO, equal vol, max div, risk parity

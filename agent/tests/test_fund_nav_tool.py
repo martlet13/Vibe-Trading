@@ -8,6 +8,10 @@ except where the real resolver is exercised against a stubbed transport.
 
 from __future__ import annotations
 
+from src.tools.path_utils import FileRoots
+from src.config.accessor import get_env_config
+
+
 import json
 from typing import Any
 
@@ -237,8 +241,8 @@ class TestGroundingEvidence:
     """
 
     def test_only_registered_fund_nav_rows_are_price_indicators(self, tmp_path):
-        from src.agent.grounding.ledger import GroundingLedger
-        from src.agent.grounding.evidence import _is_registered_price_indicator, _price_field_for_path
+        from evals.grounding.ledger import GroundingLedger
+        from evals.grounding.evidence import _is_registered_price_indicator, _price_field_for_path
 
         payload = {
             "ok": True,
@@ -260,7 +264,7 @@ class TestGroundingEvidence:
             },
         }
         for tool in ("get_fund_nav", "unrelated_tool"):
-            ledger = GroundingLedger(run_dir=tmp_path / tool, user_message="Read fund NAV")
+            ledger = GroundingLedger(roots=FileRoots.from_config(get_env_config().api), run_dir=tmp_path / tool, user_message="Read fund NAV")
             ledger.ingest_tool_result(
                 tool_name=tool,
                 arguments={"funds": ["110022"]},
@@ -285,7 +289,7 @@ class TestIdentityGateBypass:
         # resolver cannot obtain for off-exchange codes. `funds` must stay
         # outside that set, or the tool becomes uncallable in the agent loop
         # (measured live: identity_required / identity_conflict loop).
-        from src.agent.grounding.identity import _SYMBOL_ARGUMENT_KEYS
+        from src.product.identity.authorization import _SYMBOL_ARGUMENT_KEYS
 
         param_names = set(GildataFundNavTool.parameters["properties"])
         assert param_names & set(_SYMBOL_ARGUMENT_KEYS) == set()

@@ -230,6 +230,8 @@ def test_tool_history_is_compact_and_bounded() -> None:
 
 
 def test_tool_is_registered_for_the_agent() -> None:
+    from src.config.accessor import get_env_config
+    from src.product.tool_policy import ToolPolicy
     from src.tools import build_registry
 
-    assert "tradingview_signals" in build_registry().tool_names
+    assert "tradingview_signals" in build_registry(policy=ToolPolicy.from_config(get_env_config())).tool_names

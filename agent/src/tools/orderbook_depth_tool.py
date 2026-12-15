@@ -1,9 +1,6 @@
 """Read-only crypto L2 order-book depth tool (OKX / Binance spot, via ccxt).
 
-Built to close a documented gap: ``src/swarm/presets/statistical_arbitrage_desk.yaml``
-tells its microstructure analyst "There is no order-book depth or quote feed
-here" because that is true for the equity data sources this project has for
-free — but it is *not* true for crypto. OKX and Binance both publish full L2
+OKX and Binance both publish full L2
 order-book snapshots over public, no-auth REST, and this project already
 depends on ``ccxt>=4.0.0`` (see ``pyproject.toml``) and already talks to both
 venues for OHLCV (``backtest/loaders/okx.py``, ``backtest/loaders/binance_loader.py``).
@@ -84,6 +81,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 from backtest.loaders.ccxt_loader import _CCXT_TIMEOUT_MS, _ccxt_proxy_config
+from src.tools._arguments import coerce_int as _coerce_int
+from src.data_gateway.reads import public_data_read
 from src.agent.tools import BaseTool
 
 logger = logging.getLogger(__name__)
@@ -171,23 +170,6 @@ def _parse_symbol(raw: Any) -> tuple[str, str] | None:
     if not parts[0].isalnum() or not parts[1].isalnum():
         return None
     return normalized, f"{parts[0]}/{parts[1]}"
-
-
-def _coerce_int(value: Any) -> int | None:
-    """Coerce a parameter to int, accepting the JSON shapes an LLM tends to send."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value) if value.is_integer() else None
-    if isinstance(value, str):
-        try:
-            number = float(value.strip())
-        except ValueError:
-            return None
-        return int(number) if number.is_integer() else None
-    return None
 
 
 def _coerce_float(value: Any) -> float | None:
@@ -306,6 +288,7 @@ class OrderBookDepthTool(BaseTool):
         'Example: {"symbol": "BTC-USDT", "exchange": "okx", "levels": 10, '
         '"notional_quote": 10000}.'
     )
+    catalog_summary = "Live crypto L2 order book from OKX or Binance spot: spread, depth imbalance and market-order impact cost."
     parameters = {
         "type": "object",
         "properties": {
@@ -343,6 +326,7 @@ class OrderBookDepthTool(BaseTool):
         "required": ["symbol"],
     }
 
+    @public_data_read(cacheable=False)
     def execute(self, **kwargs: Any) -> str:
         """Fetch one order-book snapshot and return the depth/spread/imbalance/impact envelope.
 

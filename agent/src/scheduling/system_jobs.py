@@ -53,8 +53,8 @@ Contracts implemented here:
 * **Repair-replay** — a system job deleted from the store by hand is
   re-seeded at the next startup, else "protected" would be vacuous.
 * **DOUBLE-gate enablement chain** — a system job executes only when BOTH
-  gates hold: the master switch ``VIBE_TRADING_ENABLE_SCHEDULER`` (without
-  it the executor never starts — ``scheduled_routes`` early-return) AND the
+  gates hold: the master switch ``VIBE_TRADING_ENABLE_SCHEDULER`` (when
+  disabled the executor never starts — ``scheduled_routes`` early-return) AND the
   job's own flag as the spec's ``enabled_predicate`` (the domain modules
   bind predicates reading the env flags they declare; THIS MODULE READS NO
   ENVIRONMENT ITSELF — predicates and schedule derivations are injected,
@@ -89,7 +89,6 @@ from typing import Callable, Optional, Sequence
 
 from src.br_data.scheduling import daily_cron_from_env as _br_data_daily_cron
 from src.br_data.scheduling import sync_job_enabled as _br_data_sync_enabled
-from src.memory.consolidation import consolidation_enabled as _memory_consolidation_enabled
 from src.scheduled_research.models import (
     JobStatus,
     ScheduledResearchJob,
@@ -242,23 +241,14 @@ class SystemJobSpec:
 # Production spec surface
 # ---------------------------------------------------------------------------
 
-#: The production specs (memory consolidation, br_data sync). Each job is ONE
+#: The production specs. Each job is ONE
 #: literal here plus ONE registry entry in ``registry.py``'s
 #: ``_INTERNAL_CALLABLES`` block; ensure_system_jobs, the guards and the
 #: lifespan wiring consume this tuple generically. Predicates and schedule
-#: derivation live in the DOMAIN modules (src.memory.consolidation,
-#: src.br_data.scheduling) so THIS module keeps reading zero env. A valid
+#: derivation live in the DOMAIN modules (src.br_data.scheduling) so THIS module keeps reading zero env. A valid
 #: edited schedule/timezone on a seeded row is trusted per the local-trust
 #: boundary.
 _SYSTEM_JOB_SPECS: tuple[SystemJobSpec, ...] = (
-    SystemJobSpec(
-        id="system:memory-consolidation",
-        schedule="0 4 * * *",
-        timezone="UTC",
-        internal_callable="memory.consolidate",
-        title="Memory consolidation",
-        enabled_predicate=_memory_consolidation_enabled,
-    ),
     # Daily Brazilian official-dataset sync on the São Paulo wall clock
     # (sync.TZ key). The cron derives from VIBE_BR_SYNC_TIME lazily — at
     # ensure time, after dotenv load — and drives the FIRST seed only: the
@@ -271,6 +261,16 @@ _SYSTEM_JOB_SPECS: tuple[SystemJobSpec, ...] = (
         title="Brazilian dataset sync",
         enabled_predicate=_br_data_sync_enabled,
     ),
+)
+
+
+#: Ids of system jobs that no longer exist. A row left in a user's store has a
+#: callable that is no longer registered, so startup cancels it (non-destructive).
+_RETIRED_SYSTEM_JOB_IDS: tuple[str, ...] = (
+    "system:memory-consolidation",
+    # Per-account and per-thesis queues now own these schedules.
+    "system:paper-settle",
+    "system:thesis-review",
 )
 
 
@@ -483,6 +483,13 @@ def ensure_system_jobs(
         store.upsert(existing, validate=False)
         (repaired if enabled else halted).append(spec.id)
         logger.info("system job %s reconciled at startup: %s", spec.id, "; ".join(notes))
+    for retired_id in _RETIRED_SYSTEM_JOB_IDS if specs is None else ():
+        retired = store.get(retired_id)
+        if retired is not None and retired.status in _RUNNABLE_STATUSES:
+            retired.status = JobStatus.CANCELLED
+            store.upsert(retired, validate=False)
+            halted.append(retired_id)
+            logger.info("system job %s retired: cancelled at startup", retired_id)
     return EnsureSystemJobsReport(
         seeded=tuple(seeded),
         repaired=tuple(repaired),

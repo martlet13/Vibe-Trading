@@ -1,7 +1,8 @@
 ---
 name: strategy-generate
-description: Create, modify, and optimize quantitative trading strategies, then backtest and evaluate them.
+description: "Create, modify and optimize a trading strategy, then backtest and evaluate it. Use for any request to build or change a backtested strategy."
 category: strategy
+tools: [backtest, read_run_artifact, project, project_write]
 ---
 
 ## Workflow
@@ -18,10 +19,10 @@ category: strategy
 
 ## Adapting a registered strategy
 
-1. Read `get_strategy_evidence(strategy_id="sdm:...")` for the parent's description and computed regime definitions. A stale, disabled, decayed or inadequately evidenced parent cannot be adapted.
-2. Call `adapt_strategy(strategy_id=..., name=..., universe=..., config=...)` with explicit codes and date window. Only name, universe and optional position sizing may change. Signal definition, entry and exit rules remain the parent's. Missing inputs require a question, never a fabricated metric or threshold.
+1. Read the parent with `project` action `get` and its `idea_...` id for its description and computed regime definitions. A stale, disabled, decayed or inadequately evidenced parent cannot be adapted.
+2. Call `project_write` action `adapt` with the parent's `id`, `name`, `universe` and a `config` with explicit source, codes and date window. Only name, universe and optional position sizing may change. Signal definition, entry and exit rules remain the parent's. Missing inputs require a question, never a fabricated metric or threshold.
 3. Use the returned assigned `run_dir` and seeded `config.json`. Generate the child's `code/signal_engine.py` from its description using the contract below; never copy a parent run's metrics. Preserve the bound codes, dates and `strategy_adaptation` metadata. Record model provenance through the normal write tool.
-4. Call `backtest(run_dir=...)`, inspect its artifacts, then `refresh_strategy_evidence(runs=[{"strategy_id": "sdm:<child>", "run_dir": "<assigned>"}], scope="strategies")`. This updates only successful named strategies and preserves the parent's evidence. Refresh refuses a different run or changed config/code/results against the run card.
+4. Call `backtest(run_dir=...)` (the seeded config records the child's first bench), inspect its artifacts, then `project_write` action `refresh_evidence` with `runs=[{"strategy_id": "<child idea id>", "run_dir": "<assigned>"}]` and `evidence_scope="strategies"`. This updates only successful named strategies and preserves the parent's evidence. Refresh refuses a different run or changed config/code/results against the run card.
 5. Read the child's evidence and report its actual quality, cost and decay warnings. A successful backtest is not adequate regime evidence or independent approval. An unchanged mathematical signal can legitimately generate identical code for another universe; hashes establish provenance, not semantic correctness of generated Python.
 
 ## Requirements Parsing
@@ -89,6 +90,28 @@ Self-check after writing `signal_engine.py`:
 - [ ] Portfolio strategy: once N stocks are selected, each weight = 1/N (for example top 10 → each 0.1), unselected names = 0
 - [ ] Signal values stay within `[-1.0, 1.0]`
 - [ ] The signal is not shifted: the engine fills a signal set on bar `t` at the open of bar `t+1`
+
+### Verify execution timing before reporting performance
+
+A successful backtest confirms execution, not fidelity to the requested rule.
+Independently calculate the first entry and exit conditions from the input bars,
+then compare their expected next-bar dates with `artifacts/fills.jsonl` (read the
+actual artifact path returned by the backtest). Check any additional cases where
+the strategy changes state. A condition true at Tuesday's close normally fills
+at Wednesday's open, not Thursday's. Explain legitimate differences from market
+closures, price limits, insufficient cash or other engine execution rules.
+If the strategy added a second delay to implement "next open", remove that
+extra delay, rerun, and report only the corrected run's metrics. Do not remove
+indicator lookbacks or an explicitly requested delay merely because they use
+`shift`. When comparing return figures with another implementation, align the
+input prices, execution prices, position sizing, fees and evaluation window as
+well as the fill dates; matching dates alone does not establish equal returns.
+
+The runner rejects detected shifts forwarded to returned targets with
+`signal_timing_double_delay`. Fix the strategy rather than changing configuration
+to bypass that error. Only when the user's rule explicitly intends extra delayed
+decisions, declare the extra bars in `intentional_signal_delay_bars`; the engine
+still adds its normal next-open delay, and the run card discloses the extra lag.
 
 ## Instrument Code Normalization
 
@@ -166,9 +189,14 @@ Self-check after writing `signal_engine.py`:
   - Rule of thumb: `"rebalance"` when the target weight itself carries the strategy (optimizers, risk budgets, continuous scaling); `"hold"` when entries and exits carry it and the weight in between is incidental.
 - `rebalance_mask`: optional execution schedule used only under `"rebalance"`. Use a pandas offset alias such as `"MS"`, `"W-FRI"`, or `"QS"`, or an explicit ISO-date list such as `["2026-01-02", "2026-02-02"]`. Each period/date selects the first aligned trading bar on or after it; ordinary bars HOLD even when the dense target is zero. An alias must not be finer than the aligned bar interval; `W-FRI` starts a Friday-anchored period and normally executes on the following Monday. Omit it to preserve every-bar execution. Do not combine it with `"hold"`.
 - `rebalance_tolerance`: drift band around the target, as a fraction of it, used only under `"rebalance"`. A resize executes once the held weight has moved further than this from its target; a **changed** target breaches any sane band on its own, so target changes always execute. Default `0.0` means no band, and then the resize test is decided by the slippage width alone — measured on a constant 20% target over 60 bars, `0.0` produced 60 fills, `0.02` produced 12, and `0.05` produced 5 while the weight never left 0.21. Use `rebalance_mask`, not tolerance, to express a strategy's execution cadence. `0.05` is a reasonable starting point, not a recommendation with evidence behind it — it is your modelling choice and the report records the value the run used.
-- `artifact_id`: optional. Set it only when the run benches an artifact registered with `sdm_register`; the backtest then records its metrics in that artifact's bench history. `bench_type` (`"initial"` / `"periodic"` / `"manual"`, default `"manual"`) states whether the run counts towards decay monitoring, which reads only `initial` and `periodic` runs. Omit both for exploratory runs.
+- `idea_id`: optional. Set it only when the run benches a strategy or factor idea of a research project; the backtest then records its metrics in that idea's bench history and links the run to it. `bench_type` (`"initial"` / `"periodic"` / `"manual"`, default `"manual"`) states whether the run counts towards decay monitoring, which reads only `initial` and `periodic` runs. Omit both for exploratory runs.
 - `initial_cash`: default 1,000,000
-- `commission`: default 0.1%
+- `commission`: market-specific, not a universal cost knob. For US stocks/ETFs,
+  remove nonzero `commission`: the US engine refuses it because it is unused.
+  Use `slippage_us` for per-side execution-price slippage (`0.0005` = 5 bps;
+  default `0.0005`). US broker commission is zero. Read the backtest result's
+  `execution_costs` for the rates actually applied, including extra slippage.
+  Cite metrics with the returned `metric_sources`; never copy a sample `rp/` path.
 - Crypto: `commission` sets both fee sides unless `maker_rate` / `taker_rate` explicitly override that side. Bare spot pairs such as `BTC-USDT` do not pay funding by default. `-PERP`, `-SWAP`, CCXT settled contract codes and strict perpetual mode retain funding; a nonzero explicit `funding_rate` also opts a bare pair into a perpetual proxy assumption. `crypto_funding_pnl` in metrics reports the signed funding actually applied, separately from trade P&L.
 - `hk_lot_sizes`: optional, Hong Kong only — `{"00700.HK": 100, "02800.HK": 500}`. HK board lots are set per issuer, so without this table every HK order is rounded to 100 shares and a name whose real lot is smaller than its target trades zero times. Codes match with or without leading zeros. Every symbol with no configured lot size uses 100 shares and is listed under `lot_assumptions` in the metrics, including runs without a table. Reports must identify these as assumptions rather than verified exchange lots.
 - Argentina (BYMA `.BA` codes, e.g. `"YPFD.BA"`): use `"source": "yahoo"` and keep `"engine": "daily"`; `.BA` codes select the BYMA engine. Local shares can take their kind from Yahoo's descriptor (ARS, one-share lots as an assumption). Declare `ar_tick_table` as `"2024-07-04"`, `"2025-09-08-leader"` (leader panel / CEDEARs) or `"2025-09-08-general"`, or an instrument-specific `tick_table` / positive `tick_size`. These are explicit rule assumptions: choose the applicable table/panel for the window and split runs across rule changes; panel membership and effective dates are not inferred. `commission` is the brokerage rate; `ar_exchange_fee_rate`, `ar_fixed_fee` and `ar_slippage` add costs. Settlement is T+2 (T+1 from 2024-05-27) counted in observed trading sessions, an approximation rather than an official calendar. Settlement is not a ban on reselling acquired shares; CEDEAR credit dates still restrict exits, including terminal liquidation. `artifacts/cash_ledger.csv` reports each fill's cash flow and settlement session (`beyond_loaded_data` past the last bar). **CEDEARs** (e.g. `"AAPL.BA"`) must be declared: `"ar_instruments": {"AAPL.BA": {"kind": "cedear", "underlying": "AAPL", "ratio_history": [{"effective_date": "YYYY-MM-DD", "ratio": "20", "credit_date": "YYYY-MM-DD"}]}}`, with ratios from the issuer's notices. A `BYMA backtest configuration incomplete` error lists every missing key at once: ask the user for them rather than guessing. Report the `ar_data_basis` metric's labels (declared / vendor / assumption).
@@ -232,3 +260,27 @@ When the user requests a backtest with codes from **different markets** (e.g. `[
 ## Supporting Files
 
 - [examples.md](examples.md) — example call sequence
+
+## Post-backtest attribution
+
+Run this section only when the user requests attribution, robustness analysis, or a comprehensive research report. A request to run a backtest ends with its results, validation warnings, and limitations. Strategy correctness and SignalEngine compliance take priority.
+
+Classify the strategy before selecting layers. An at-risk strategy has Sharpe ≤ 0.5 or MaxDD ≥ 40% and uses Layer 1 plus Layer 4 for failure diagnosis. A sub-optimal strategy has Sharpe ≤ 1.0 or MaxDD ≥ 20% and uses all applicable layers. A healthy strategy uses Layer 1 plus Layer 2 for scalability. If the user explicitly requests full analysis, run all four layers.
+
+### Layer 1 — Trade Attribution
+
+If `artifacts/trades.csv` exists, read exit rows when an `event` column exists. Include zero-PnL exits. Only files without `event` use the legacy `pnl != 0` convention. Report top-five winners and losers with code, side, timestamp, PnL, return, holding days, and reason. Check profitability after removing the top five winners. Break down exit reasons by count, total PnL, average PnL, and win rate. Group holding periods into short (<3 days), medium (3–20 days), and long (>20 days).
+
+### Layer 2 — Beta Regression
+
+For a backtest longer than 60 trading days, fetch the appropriate benchmark with `get_market_data`. Use CSI 300 (`000300.SH`) for A-shares, S&P 500 (`SPY`) for US equities, and BTC (`BTC-USDT`) for crypto. For mixed markets, use the majority market by trade count or an equal-weighted composite when no market exceeds 50%. Compute strategy daily returns from `artifacts/equity.csv` and report annualized alpha, beta, R², and alpha t-statistic. If `|t| < 2`, state that returns are not statistically distinguishable from benchmark exposure. Load `performance-attribution` for comprehensive factor attribution.
+
+### Layer 3 — Regime Analysis
+
+For a backtest longer than one year with benchmark data, load `correlation-analysis` and follow its regime classification rules. Report trades, win rate, total PnL, and average PnL per trade for each regime. Flag when one regime contributes more than 60% of total profit.
+
+### Layer 4 — Monte Carlo Permutation Test
+
+If `artifacts/validation.json` contains `monte_carlo`, report actual Sharpe, its p-value, actual maximum drawdown, and its p-value. When a p-value exceeds 0.05, state that performance is not statistically distinguishable from random trade ordering.
+
+Before output, check that every conclusion is tied to an artifact or tool result, layers do not contradict each other, and the strategy's primary risk is disclosed. Load `backtest-diagnose` for code-level diagnosis when strategy logic bugs are suspected.

@@ -125,7 +125,7 @@ class _SlidingWindowRateLimiter:
             self._hits.clear()
 
 
-# 30 requests / minute / client IP: /correlation runs real cross-asset math on
+# 30 requests / minute / client IP: /correlation/analysis runs real cross-asset math on
 # each hit, so a moderate ceiling is enough to blunt abuse without hurting UX.
 _correlation_rate_limiter = _SlidingWindowRateLimiter(max_requests=30, window_seconds=60.0)
 
@@ -155,8 +155,8 @@ def _provider_readiness() -> Tuple[bool, str]:
     """
     try:
         from src.config.accessor import get_env_config
-        from src.providers.capabilities import provider_env_names
-        from src.providers.llm import _sync_provider_env
+        from src.providers.registry import provider_env_names
+        from src.providers.settings import _sync_provider_env
     except Exception as exc:  # noqa: BLE001 — degrade to not-ready, never crash the probe
         logger.warning("readiness: provider config import failed: %r", exc)
         return False, "provider configuration unavailable"
@@ -233,6 +233,15 @@ def register_system_routes(
 
     # --- Routes ---
 
+    @app.get("/api/system/update", dependencies=[Depends(host.require_local_or_auth)])
+    async def check_software_update():
+        from src.update import check_update
+
+        try:
+            return await asyncio.to_thread(check_update, _app_version)
+        except Exception:
+            raise HTTPException(503, "Could not check for updates. Try again later.") from None
+
     def _health_payload() -> HealthResponse:
         return HealthResponse(
             status="healthy",
@@ -248,11 +257,6 @@ def register_system_routes(
         container be restarted?", and the answer is no as long as this handler
         runs at all. Deeper checks belong on ``/ready``.
         """
-        return _health_payload()
-
-    @app.get("/health", response_model=HealthResponse)
-    async def health_check():
-        """Backward-compatible alias for ``/live`` (legacy monitors)."""
         return _health_payload()
 
     @app.get("/ready")
@@ -279,6 +283,11 @@ def register_system_routes(
         days: int = Query(90, ge=7, le=365),
         method: str = Query("pearson"),
         include_regime: bool = Query(False),
+        corr_window: int = Query(60, description="Rolling correlation window in bars", ge=5, le=250),
+        edge_threshold: float = Query(0.5, description="|corr| level at which a pair counts as an edge", gt=0.0, lt=1.0),
+        smooth_window: int = Query(5, description="Trailing smoothing window in bars", ge=1, le=60),
+        enter_threshold: float = Query(0.65, description="Smoothed density that opens a FUSED regime", gt=0.0, lt=1.0),
+        exit_threshold: float = Query(0.45, description="Smoothed density that closes a FUSED regime (must be below enter_threshold)", gt=0.0, lt=1.0),
     ):
         """Return matrix and optional regime from one price snapshot."""
         from backtest.correlation import compute_correlation_analysis
@@ -291,103 +300,18 @@ def register_system_routes(
         if method not in ("pearson", "spearman"):
             raise HTTPException(status_code=400, detail="method must be pearson or spearman")
         try:
-            return await asyncio.to_thread(compute_correlation_analysis, codes=code_list, days=days, method=method, include_regime=include_regime)
+            if exit_threshold >= enter_threshold:
+                raise ValueError("exit_threshold must be below enter_threshold")
+            return await asyncio.to_thread(
+                compute_correlation_analysis, codes=code_list, days=days, method=method,
+                include_regime=include_regime, corr_window=corr_window, edge_threshold=edge_threshold,
+                smooth_window=smooth_window, enter_threshold=enter_threshold, exit_threshold=exit_threshold,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         except Exception:
             logger.exception("correlation analysis failed")
             raise HTTPException(status_code=502, detail="Data request failed. Check data-source connectivity and retry.")
-
-    @app.get("/correlation", dependencies=[Depends(require_auth)])
-    async def get_correlation_matrix(
-        request: Request,
-        codes: str = Query(..., description="Comma-separated asset codes, e.g. BTC-USDT,ETH-USDT,SPY"),
-        days: int = Query(90, description="Lookback window in days", ge=7, le=365),
-        method: str = Query("pearson", description="Correlation method: pearson or spearman"),
-    ):
-        """Compute cross-asset correlation matrix from daily returns.
-
-        Fetches price data for each code via available data loaders,
-        computes pairwise correlation of daily returns over the lookback window.
-        """
-        from backtest.correlation import compute_correlation_matrix
-
-        if not _correlation_rate_limiter.allow(_client_key(request)):
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Rate limit exceeded, try again later",
-            )
-
-        code_list = [c.strip() for c in codes.split(",") if c.strip()]
-        if len(code_list) < 2:
-            raise HTTPException(status_code=400, detail="At least 2 asset codes required")
-        if len(code_list) > 20:
-            raise HTTPException(status_code=400, detail="Maximum 20 assets per request")
-        if method not in ("pearson", "spearman"):
-            raise HTTPException(status_code=400, detail="method must be 'pearson' or 'spearman'")
-
-        try:
-            result = await asyncio.to_thread(
-                compute_correlation_matrix, codes=code_list, days=days, method=method
-            )
-            return result
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        except Exception:
-            logger.exception("Correlation computation failed for codes=%s", code_list)
-            raise HTTPException(status_code=500, detail="Correlation computation failed")
-
-    @app.get("/correlation/regime", dependencies=[Depends(require_auth)])
-    async def get_correlation_regime(
-        request: Request,
-        codes: str = Query(..., description="Comma-separated asset codes, e.g. BTC-USDT,ETH-USDT,SPY"),
-        days: int = Query(90, description="Timeline length in daily bars", ge=30, le=365),
-        corr_window: int = Query(60, description="Rolling correlation window in bars", ge=5, le=250),
-        edge_threshold: float = Query(0.5, description="|corr| level at which a pair counts as an edge", gt=0.0, lt=1.0),
-        smooth_window: int = Query(5, description="Trailing smoothing window in bars", ge=1, le=60),
-        enter_threshold: float = Query(0.65, description="Smoothed density that opens a FUSED regime", gt=0.0, lt=1.0),
-        exit_threshold: float = Query(0.45, description="Smoothed density that closes a FUSED regime (must be below enter_threshold)", gt=0.0, lt=1.0),
-    ):
-        """Correlation-regime timeline: edge density + hysteresis over time.
-
-        Applies Mode 1 of the correlation-regime skill to the same price data
-        /correlation uses: rolling pairwise correlations are reduced to an
-        edge-density series, causally smoothed, and run through a two-threshold
-        hysteresis state machine. Descriptive risk context, not a trading
-        signal. Shares /correlation's rate-limit budget.
-        """
-        from backtest.regime import compute_regime_timeline
-
-        if not _correlation_rate_limiter.allow(_client_key(request)):
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Rate limit exceeded, try again later",
-            )
-
-        code_list = [c.strip() for c in codes.split(",") if c.strip()]
-        if len(code_list) < 2:
-            raise HTTPException(status_code=400, detail="At least 2 asset codes required")
-        if len(code_list) > 20:
-            raise HTTPException(status_code=400, detail="Maximum 20 assets per request")
-        if exit_threshold >= enter_threshold:
-            raise HTTPException(status_code=400, detail="exit_threshold must be below enter_threshold")
-
-        try:
-            return await asyncio.to_thread(
-                compute_regime_timeline,
-                codes=code_list,
-                days=days,
-                corr_window=corr_window,
-                edge_threshold=edge_threshold,
-                smooth_window=smooth_window,
-                enter_threshold=enter_threshold,
-                exit_threshold=exit_threshold,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        except Exception:
-            logger.exception("Regime timeline computation failed for codes=%s", code_list)
-            raise HTTPException(status_code=500, detail="Regime timeline computation failed")
 
     @app.post("/system/shutdown")
     async def shutdown_local_api(
@@ -415,7 +339,7 @@ def register_system_routes(
         Authenticated: the skill inventory describes the agent's installed
         capabilities and is not appropriate pre-auth reconnaissance material.
         """
-        from src.agent.skills import SkillsLoader
+        from src.product.resources.skills import SkillsLoader
 
         loader = SkillsLoader()
         return [
@@ -433,7 +357,7 @@ def register_system_routes(
             "service": "Vibe-Trading API",
             "version": _app_version,
             "docs": "/docs",
-            "health": "/health",
+            "health": "/live",
         }
 
     # --- API documentation ---

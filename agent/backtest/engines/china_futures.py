@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any, Dict, Hashable, Mapping, TypeVar
+from typing import Any, Dict, Mapping, TypeVar
 
 import pandas as pd
 
@@ -161,7 +161,8 @@ class ChinaFuturesEngine(FuturesBaseEngine):
     Config keys:
       - slippage: default 0.0005
       - margin_rate_override: override margin rate for all products
-      - commission_override: override commission for all products
+      - commission_override: commission rate on notional (price x contract
+        multiplier) for all products, replacing the product table
     """
 
     #: (product, field) -> the generic constant this run was priced on. A
@@ -231,17 +232,6 @@ class ChinaFuturesEngine(FuturesBaseEngine):
             )
         return default
 
-    def _engine_diagnostics(self) -> Dict[str, Any]:
-        """Report every table lookup this run priced on a generic default."""
-        if not self._pricing_defaults:
-            return {}
-        return {
-            "pricing_assumptions": [
-                {"product": product, "field": field, "value": value}
-                for (product, field), value in sorted(self._pricing_defaults.items())
-            ]
-        }
-
     def can_execute(self, symbol: str, direction: int, bar: pd.Series) -> bool:
         """China futures: T+0, both directions, price-limit enforced.
 
@@ -282,7 +272,12 @@ class ChinaFuturesEngine(FuturesBaseEngine):
         asymmetry (some products charge different rates for close-today).
         """
         if self._commission_override is not None:
-            return size * price * self._commission_override
+            # ``size`` counts contracts, so the rate applies to the contract's
+            # notional, the same as a table rate (#2502).
+            return (
+                size * price * self.get_contract_multiplier(self._active_symbol)
+                * self._commission_override
+            )
         return self.calc_commission_for_symbol(self._active_symbol, size, price, is_open)
 
     def calc_commission_for_symbol(

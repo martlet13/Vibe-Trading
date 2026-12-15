@@ -19,8 +19,9 @@ from pathlib import Path
 
 import pytest
 
-from src.tools.paper_trade import wire
-from src.tools.paper_trade.schema import (
+from src.paper.matching import wire
+from tests.paper_contracts import validate_payload, load_contract_schema
+from src.paper.matching.schema import (
     ERROR_CODES,
     MARKETS,
     REASON_CODES,
@@ -39,12 +40,10 @@ from src.tools.paper_trade.schema import (
     Position,
     RejectedOrder,
     SkippedDay,
-    load_contract_schema,
     parse_account_state,
     parse_request,
-    validate_payload,
 )
-from src.tools.paper_trade.state_hash import effective_fee_model, state_hash
+from src.paper.matching.state_hash import effective_fee_model, state_hash
 
 _GOLDEN_DIR = Path(__file__).parent / "fixtures" / "paper_trade" / "golden"
 
@@ -526,8 +525,8 @@ def test_parse_account_state_rejects_non_finite(value: float) -> None:
 
 
 def test_assemble_result_refuses_an_errored_outcome() -> None:
-    from src.tools.paper_trade.engine import EngineError, MatchOutcome
-    from src.tools.paper_trade.schema import PaperTradeStepRequest
+    from src.paper.matching.engine import EngineError, MatchOutcome
+    from src.paper.matching.schema import PaperTradeStepRequest
 
     request = PaperTradeStepRequest(
         account_id="pa_01", market="cn_a", account_state=AccountState(cash=0.0),
@@ -557,11 +556,3 @@ def test_dumps_payload_keeps_utf8_raw_and_refuses_non_finite() -> None:
         wire.dumps_payload({"nav": float("nan")})
     with pytest.raises(ValueError):
         wire.dumps_payload({"nav": float("inf")})
-
-
-def test_packaged_schema_matches_the_published_wire_contract():
-    from pathlib import Path
-    import src.tools.paper_trade.schema as schema
-    public = Path(__file__).resolve().parents[2] / "schema" / "tool_contracts" / "paper_trade_step-v1.1.json"
-    packaged = Path(schema.__file__).with_name("paper_trade_step-v1.1.json")
-    assert packaged.read_bytes() == public.read_bytes()

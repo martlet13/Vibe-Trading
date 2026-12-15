@@ -17,10 +17,13 @@ class ScheduledResearchTool(BaseTool):
 
     name = "scheduled_research"
     description = (
-        "Inspect scheduled research and prepare create/cancel proposals. This is "
+        "Use inbox for cross-session task decisions, worker state and research results. Use status for Paper, Shadow and thesis automation state, optionally by job_id. Inspect scheduled research and prepare create/cancel proposals. This is "
         "the only scheduled-research tool and is READ-ONLY: propose_create and "
         "propose_cancel never change jobs. A human must confirm the proposal in "
         "the current surface before it is committed."
+    )
+    catalog_summary = (
+        "Check the task inbox, scheduled research and playbooks, or draft changes for human confirmation."
     )
     parameters = {
         "type": "object",
@@ -28,36 +31,39 @@ class ScheduledResearchTool(BaseTool):
             "action": {
                 "type": "string",
                 "enum": [
-                    "status",
+                    "status", "inbox",
                     "list_jobs",
                     "get_job",
                     "list_playbooks",
                     "propose_create",
                     "propose_cancel",
+                    "propose_pause", "propose_resume", "propose_check",
                 ],
             },
-            "job_id": {"type": "string"},
+            "job_id": {"type": "string", "description": "Exact task ID for controls. Use paper:<id> or thesis:<symbol> for tracking. Check is tracking only."},
             "draft": {
                 "type": "object",
                 "description": "Create draft; required for propose_create.",
                 "additionalProperties": False,
                 "properties": {
-                    "title": {"type": "string"},
+                    "title": {"type": "string", "description": "Short job name shown in the job list."},
                     "source": {
                         "type": "object",
+                        "description": "What runs: a prompt, or a playbook from list_playbooks.",
                         "properties": {
                             "kind": {"type": "string", "enum": ["prompt", "playbook"]},
-                            "prompt": {"type": "string"},
-                            "playbook_slug": {"type": "string"},
-                            "variables": {"type": "object"},
+                            "prompt": {"type": "string", "description": "Research prompt; for kind=prompt."},
+                            "playbook_slug": {"type": "string", "description": "Playbook slug from list_playbooks; for kind=playbook."},
+                            "variables": {"type": "object", "description": "Values for the playbook's declared variables; undeclared names are rejected."},
                         },
                         "required": ["kind"],
                     },
                     "schedule": {
                         "type": "object",
+                        "description": "When the job runs.",
                         "properties": {
-                            "expression": {"type": "string"},
-                            "timezone": {"type": ["string", "null"]},
+                            "expression": {"type": "string", "description": "5-field cron expression, or an interval in milliseconds."},
+                            "timezone": {"type": ["string", "null"], "description": "IANA timezone for cron, e.g. Asia/Shanghai; null means UTC."},
                         },
                         "required": ["expression"],
                     },
@@ -67,12 +73,13 @@ class ScheduledResearchTool(BaseTool):
                     },
                     "delivery": {
                         "type": "object",
+                        "description": "Where results go.",
                         "properties": {
                             "mode": {
                                 "type": "string",
                                 "enum": ["in_app", "origin", "configured"],
                             },
-                            "target_ref": {"type": "string"},
+                            "target_ref": {"type": "string", "description": "Operator-configured delivery target name; required for mode=configured."},
                             "format": {
                                 "type": ["string", "null"],
                                 "enum": ["html", "pdf", None],
@@ -103,8 +110,15 @@ class ScheduledResearchTool(BaseTool):
             str(kwargs.get("session_id") or self._default_session_id or "").strip()
             or None
         )
-        if action == "status":
+        if action == "inbox":
+            from src.scheduling.inbox import snapshot
+
+            payload = snapshot(limit=10)
+        elif action == "status":
+            from src.scheduling.automation import snapshot
+
             payload = scheduler_status()
+            payload["automation"] = snapshot(kwargs.get("job_id"), limit=10)
             payload["delivery_targets"] = [
                 target.public_dict() for target in list_delivery_targets()
             ]
@@ -127,6 +141,10 @@ class ScheduledResearchTool(BaseTool):
             if not isinstance(draft, dict):
                 raise ValueError("draft is required for propose_create")
             payload = propose_create(draft, session_id=session_id)
+        elif action in ("propose_pause", "propose_resume", "propose_check"):
+            from src.scheduled_research.proposals import propose_control
+
+            payload = propose_control(str(kwargs.get("job_id") or ""), action.removeprefix("propose_"), session_id=session_id)
         elif action == "propose_cancel":
             job_id = str(kwargs.get("job_id") or "").strip()
             if not job_id:

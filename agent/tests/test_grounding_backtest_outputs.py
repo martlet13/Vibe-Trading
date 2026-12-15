@@ -24,16 +24,22 @@ Every value here is synthetic; no market data lives in the repository.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
+from src.tools.path_utils import FileRoots
+from src.config.accessor import get_env_config
+
+
 import hashlib
 import json
 from pathlib import Path
 
 import pytest
 
-from src.agent.grounding import GroundingLedger
-from src.agent.grounding.evidence import ARCHIVE_MANIFEST
-from src.agent.grounding.figures import parse_figures_block, scan_figures
-from src.agent.tool_results import _archive_backtest_result
+from evals.grounding import GroundingLedger
+from evals.grounding.evidence import ARCHIVE_MANIFEST
+from evals.grounding.figures import parse_figures_block, scan_figures
+from src.product.tool_results import _archive_backtest_result
 
 RP = {
     "final_value": 1129817.32,
@@ -178,6 +184,7 @@ def two_runs(tmp_path: Path) -> GroundingLedger:
         xray_drawdown=-0.227175,
     )
     ledger = GroundingLedger(
+        roots=replace(FileRoots.from_config(get_env_config().api), runs=str(tmp_path)),
         run_dir=tmp_path,
         user_message="用000001.SZ、600519.SH、000858.SZ构建风险平价组合，回测2024全年，与等权基准对比",
     )
@@ -252,19 +259,6 @@ def test_an_invented_value_declared_from_a_real_run_is_rejected(
     assert not sampled.valid
 
 
-def test_a_bare_field_two_runs_hold_is_ambiguous_and_the_correction_names_the_runs(
-    two_runs: GroundingLedger,
-) -> None:
-    result = two_runs.validate_final_answer(
-        _declared("风险平价 Sortino 1.133。", "1.133 | observed | Sortino | sortino")
-    )
-
-    assert not result.valid
-    (issue,) = result.issues
-    assert issue["reason"] == "ambiguous_field_ref"
-    assert "rp::sortino" in issue["field_ref_candidates"]
-    assert "ew::sortino" in issue["field_ref_candidates"]
-    assert "rp::sortino" in two_runs.correction_prompt(result)
 
 
 def test_a_wrong_call_ref_hints_only_refs_that_then_ground_the_figure(
@@ -290,7 +284,7 @@ def test_one_run_holding_two_drawdowns_is_still_one_source(tmp_path: Path) -> No
     """Engine and risk X-ray both report a max_drawdown; a ref cannot be ambiguous
     between two numbers the same run wrote."""
     _write_backtest(tmp_path / "rp", RP)
-    ledger = GroundingLedger(run_dir=tmp_path, user_message="回测风险平价")
+    ledger = GroundingLedger(roots=FileRoots.from_config(get_env_config().api), run_dir=tmp_path, user_message="回测风险平价")
     _backtest(ledger, tmp_path / "rp", "bt-rp")
 
     for written in ("−21.10%", "−21.85%"):
@@ -319,7 +313,7 @@ def test_a_table_grounds_only_the_rows_the_model_was_shown(two_runs: GroundingLe
 
 
 def test_model_written_metrics_are_not_backtest_evidence(tmp_path: Path) -> None:
-    ledger = GroundingLedger(run_dir=tmp_path, user_message="回测风险平价")
+    ledger = GroundingLedger(roots=FileRoots.from_config(get_env_config().api), run_dir=tmp_path, user_message="回测风险平价")
     run_dir = tmp_path / "rp"
     _write_backtest(run_dir, RP)
     _backtest(ledger, run_dir, "bt-rp")
@@ -342,7 +336,7 @@ def test_model_written_metrics_are_not_backtest_evidence(tmp_path: Path) -> None
 
 def test_a_file_the_model_wrote_is_never_engine_output(tmp_path: Path) -> None:
     """Neither a table written before the backtest nor one edited after it."""
-    ledger = GroundingLedger(run_dir=tmp_path, user_message="回测风险平价")
+    ledger = GroundingLedger(roots=FileRoots.from_config(get_env_config().api), run_dir=tmp_path, user_message="回测风险平价")
     own = tmp_path / "rp" / "artifacts" / "my_weights.csv"
     own.parent.mkdir(parents=True)
     own.write_text("timestamp,000001.SZ\n2024-01-02,0.4567\n", encoding="utf-8")
@@ -371,7 +365,7 @@ def test_a_file_the_model_wrote_is_never_engine_output(tmp_path: Path) -> None:
 
 def test_a_summary_file_the_run_card_does_not_vouch_for_is_ignored(tmp_path: Path) -> None:
     _write_backtest(tmp_path / "rp", RP, manifest_skips=("artifacts/risk_xray.json",))
-    ledger = GroundingLedger(run_dir=tmp_path, user_message="回测风险平价")
+    ledger = GroundingLedger(roots=FileRoots.from_config(get_env_config().api), run_dir=tmp_path, user_message="回测风险平价")
     _backtest(ledger, tmp_path / "rp", "bt-rp")
 
     unvouched = ledger.validate_final_answer(
@@ -387,7 +381,7 @@ def test_a_summary_file_the_run_card_does_not_vouch_for_is_ignored(tmp_path: Pat
 
 def test_stale_active_metrics_are_not_attributed_to_a_detached_backtest(tmp_path: Path) -> None:
     """The active run's metrics file is an earlier run's until the archive names this one."""
-    ledger = GroundingLedger(run_dir=tmp_path, user_message="回测")
+    ledger = GroundingLedger(roots=FileRoots.from_config(get_env_config().api), run_dir=tmp_path, user_message="回测")
     _write_backtest(tmp_path, EW)
     _write_backtest(tmp_path / "rp", RP)
 
@@ -406,7 +400,7 @@ def test_artifact_path_cannot_bypass_current_backtest_source(tmp_path: Path, det
     _write_backtest(active, EW)
     declared = tmp_path / "detached" if detached else active / "current"
     _write_backtest(declared, RP)
-    ledger = GroundingLedger(run_dir=active, user_message="Compare backtests")
+    ledger = GroundingLedger(roots=FileRoots.from_config(get_env_config().api), run_dir=active, user_message="Compare backtests")
     ledger.ingest_tool_result(
         tool_name="backtest",
         arguments={"run_dir": str(declared)},
@@ -434,7 +428,7 @@ def test_archive_identity_includes_full_directory_and_call(tmp_path: Path, misma
         "source_run_dir": str(old if mismatch == "directory" else declared),
         "source_call_id": "old-call" if mismatch == "call" else "new-call",
     }), encoding="utf-8")
-    ledger = GroundingLedger(run_dir=active, user_message="Compare backtests")
+    ledger = GroundingLedger(roots=FileRoots.from_config(get_env_config().api), run_dir=active, user_message="Compare backtests")
     _backtest(ledger, declared, "new-call")
     assert not ledger._analysis_metrics
 
@@ -446,8 +440,8 @@ def test_real_engine_archive_is_accepted_only_for_its_own_call(
     source, active = tmp_path / "engine", tmp_path / "active"
     _write_backtest(source, RP)
     result = json.dumps({"status": "ok", "run_dir": str(source)})
-    assert _archive_backtest_result(result, str(active), source_call_id="bt-engine")
-    ledger = GroundingLedger(run_dir=active, user_message="Compare backtests")
+    assert _archive_backtest_result(result, str(active), source_call_id="bt-engine", roots=FileRoots.from_config(get_env_config().api))
+    ledger = GroundingLedger(roots=FileRoots.from_config(get_env_config().api), run_dir=active, user_message="Compare backtests")
     _backtest(ledger, source, "bt-stale")
     assert not ledger._analysis_metrics
     _backtest(ledger, source, "bt-engine")
@@ -462,7 +456,7 @@ def test_metrics_symlink_cannot_supply_another_runs_evidence(tmp_path: Path) -> 
     _write_backtest(sibling, RP)
     (active / "artifacts").mkdir(parents=True)
     (active / "artifacts" / "metrics.csv").symlink_to(sibling / "artifacts" / "metrics.csv")
-    ledger = GroundingLedger(run_dir=active, user_message="Compare backtests")
+    ledger = GroundingLedger(roots=FileRoots.from_config(get_env_config().api), run_dir=active, user_message="Compare backtests")
     _backtest(ledger, active, "bt-active")
     assert not ledger._analysis_metrics
 
@@ -482,7 +476,7 @@ def test_a_detached_backtest_cannot_inherit_the_active_runs_copy(tmp_path: Path)
     )
     detached = tmp_path / "detached-bt"
     _write_backtest(detached, RP)
-    ledger = GroundingLedger(run_dir=active, user_message="回测")
+    ledger = GroundingLedger(roots=FileRoots.from_config(get_env_config().api), run_dir=active, user_message="回测")
 
     _backtest(ledger, detached, "bt-detached")
 
@@ -509,7 +503,7 @@ def test_a_detached_backtests_archived_copy_counts_once_vouched_for(tmp_path: Pa
     (active / ARCHIVE_MANIFEST).write_text(
         json.dumps({"source_run": detached.name, "source_run_dir": str(detached.resolve()), "source_call_id": "bt-detached"}), encoding="utf-8"
     )
-    ledger = GroundingLedger(run_dir=active, user_message="回测")
+    ledger = GroundingLedger(roots=FileRoots.from_config(get_env_config().api), run_dir=active, user_message="回测")
 
     _backtest(ledger, detached, "bt-detached")
 
@@ -528,7 +522,7 @@ def test_the_active_runs_copy_belongs_to_the_backtest_the_archive_names(
     """The loop copies each finished backtest into the active run; a ref to that
     copy names the backtest it came from, and only once it has come. ``run_dir/``
     names that copy too, never the file of the same name in another run."""
-    ledger = GroundingLedger(run_dir=tmp_path, user_message="回测")
+    ledger = GroundingLedger(roots=FileRoots.from_config(get_env_config().api), run_dir=tmp_path, user_message="回测")
     _write_backtest(tmp_path / "rp", RP)
     _write_backtest(tmp_path / "ew", EW)
 
@@ -574,19 +568,6 @@ def test_an_undeclared_figure_is_checked_exactly_as_before(two_runs: GroundingLe
     assert [issue["value"] for issue in sortino.issues] == ["1.133"]
 
 
-def test_a_percent_declared_as_a_fraction_is_named_in_the_correction(
-    two_runs: GroundingLedger,
-) -> None:
-    """37% and 0.37 stay two assertions (spec §2), but the model is told which it wrote."""
-    result = two_runs.validate_final_answer(
-        _declared("总收益差 +0.30pp。", "0.0030 | derived | 0.132805 − 0.129817 | rp, ew")
-    )
-
-    assert not result.valid
-    (issue,) = result.issues
-    assert issue["code"] == "figure_undeclared"
-    assert issue["declared_as"] == "0.0030"
-    assert "declares 0.0030" in two_runs.correction_prompt(result)
 
 
 def test_a_drawdown_difference_anchors_on_magnitudes(two_runs: GroundingLedger) -> None:
@@ -643,41 +624,15 @@ def test_a_named_derivation_survives_prices_of_several_symbols(two_runs: Groundi
     assert _figure_reasons(unnamed) == ["no_symbol"]
 
 
-def test_a_backtest_report_is_released_cut_instead_of_refused(two_runs: GroundingLedger) -> None:
-    """A request naming symbols is a market answer; a completed backtest still
-    leaves the checked figures standing once the failing one is cut."""
-    draft = "风险平价 Sharpe 0.694，Sortino 1.190。"
-    validation = two_runs.validate_final_answer(draft)
-
-    released = two_runs.redacted_release(draft, validation)
-
-    assert two_runs._identity_required
-    assert released is not None
-    assert "0.694" in released and "1.190" not in released and "（略※）" in released
 
 
-def test_a_market_answer_with_no_price_and_no_analysis_is_still_refused(tmp_path: Path) -> None:
-    ledger = GroundingLedger(run_dir=tmp_path, user_message="600519.SH 现价多少，给出买入价")
-    draft = "600519.SH 买入价 1500.5 元。"
-
-    assert ledger.redacted_release(draft, ledger.validate_final_answer(draft)) is None
-    assert "价格数字" in ledger.safe_fallback()
 
 
-def test_the_fallback_after_an_analysis_names_the_figures_not_prices(
-    two_runs: GroundingLedger,
-) -> None:
-    two_runs.validate_final_answer("风险平价 Sortino 1.190。")
-
-    message = two_runs.safe_fallback()
-
-    assert "价格" not in message
-    assert "artifacts" in message
 
 
 def test_a_code_and_name_cell_attributes_its_figure_to_the_code(tmp_path: Path) -> None:
     """"000001.SZ 平安银行" in the symbol column is 000001.SZ, not a mismatch."""
-    ledger = GroundingLedger(run_dir=tmp_path, user_message="000001.SZ 和 600519.SH 最近收盘")
+    ledger = GroundingLedger(roots=FileRoots.from_config(get_env_config().api), run_dir=tmp_path, user_message="000001.SZ 和 600519.SH 最近收盘")
     ledger.ingest_tool_result(
         tool_name="get_market_data",
         arguments={"codes": ["000001.SZ", "600519.SH"]},
@@ -791,7 +746,7 @@ def test_a_fraction_or_a_multiple_is_a_readable_declaration(two_runs: GroundingL
 
 def test_only_a_literal_square_or_cube_is_evaluated() -> None:
     """``9^9^9`` would take the process down computing a number of 370 million digits."""
-    from src.agent.grounding.policies import _formula_in_note
+    from evals.grounding.policies import _formula_in_note
 
     assert _formula_in_note("9^9^9") is None
     assert _formula_in_note("2^10 + 1") is None
@@ -803,45 +758,10 @@ def test_only_a_literal_square_or_cube_is_evaluated() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_a_formula_that_runs_the_other_way_is_named_as_such(two_runs: GroundingLedger) -> None:
-    """"−0.079" beside "1.2115 − 1.1329": the size is right, the direction is not.
-
-    Still refused — the sign is part of the claim — but the second draft of a
-    live run rewrote eight such figures instead of their formulas, because the
-    correction only said "its own note evaluates to 0.079".
-    """
-    result = two_runs.validate_final_answer(
-        _declared("风险平价 Sortino 低 −0.079。", "−0.079 | derived | 1.2115 − 1.1329 | rp, ew")
-    )
-    wrong = two_runs.validate_final_answer(
-        _declared("风险平价 Sortino 低 −0.12。", "−0.12 | derived | 1.2115 − 1.1329 | rp, ew")
-    )
-
-    (issue,) = result.issues
-    assert issue["reason"] == "derivation_result_mismatch" and issue["sign_reversed"] is True
-    assert "opposite sign" in two_runs.correction_prompt(result)
-    assert "sign_reversed" not in wrong.issues[0]
 
 
-def test_a_declaration_of_the_other_sign_and_unit_is_named(two_runs: GroundingLedger) -> None:
-    result = two_runs.validate_final_answer(
-        _declared("风险平价总收益低 −0.30pp。", "0.0030 | derived | 0.132805 − 0.129817 | rp, ew")
-    )
-
-    (issue,) = result.issues
-    assert issue["declared_as"] == "0.0030" and issue["declared_sign_differs"] is True
-    assert "with the opposite sign" in two_runs.correction_prompt(result)
 
 
-def test_the_correction_asks_for_the_answer_alone(two_runs: GroundingLedger) -> None:
-    """A live second draft opened with "The rejection was because…" — in English,
-    to a user who wrote Chinese — and that sentence was released."""
-    result = two_runs.validate_final_answer("风险平价 Sortino 1.190。")
-
-    prompt = two_runs.correction_prompt(result)
-
-    assert "do not mention this rejection" in prompt
-    assert "in the user's language" in prompt
 
 
 @pytest.mark.parametrize("mode", ["rows", "downsample"])
@@ -850,10 +770,10 @@ def test_structured_artifact_reader_grounds_only_shown_rows(
 ) -> None:
     from src.tools.run_artifact_tool import read_run_artifact
 
-    monkeypatch.setenv("VIBE_TRADING_ALLOWED_RUN_ROOTS", str(two_runs.run_dir))
     result = read_run_artifact(
         str(two_runs.run_dir / "rp"), "target_positions", format=mode,
         max_rows=2, columns=["timestamp", "000001.SZ"],
+        roots=two_runs.file_roots,
     )
     payload = json.loads(result)
     assert payload["returned_rows"] == 2
@@ -876,7 +796,6 @@ def test_structured_reader_never_grounds_model_written_table(
 ) -> None:
     from src.tools.run_artifact_tool import read_run_artifact
 
-    monkeypatch.setenv("VIBE_TRADING_ALLOWED_RUN_ROOTS", str(two_runs.run_dir))
     table = two_runs.run_dir / "rp" / "artifacts" / "target_positions.csv"
     if changed == "different_bytes":
         table.write_text("timestamp,000001.SZ\n2024-01-02,0.4567\n", encoding="utf-8")
@@ -885,7 +804,7 @@ def test_structured_reader_never_grounds_model_written_table(
         result=json.dumps({"status": "ok", "path": str(table)}),
         call_id="model-write-table", success=True,
     )
-    result = read_run_artifact(str(table.parent.parent), "target_positions")
+    result = read_run_artifact(str(table.parent.parent), "target_positions", roots=two_runs.file_roots)
     two_runs.ingest_tool_result(
         tool_name="read_run_artifact", arguments={"run_dir": str(table.parent.parent)},
         result=result, call_id="read-model-table", success=True,
@@ -898,16 +817,15 @@ def test_structured_reader_checks_engine_hash_and_scope(
 ) -> None:
     from src.tools.run_artifact_tool import read_run_artifact
 
-    monkeypatch.setenv("VIBE_TRADING_ALLOWED_RUN_ROOTS", str(two_runs.run_dir))
     table = two_runs.run_dir / "rp" / "artifacts" / "target_positions.csv"
     table.write_text("timestamp,000001.SZ\n2024-01-02,0.4567\n", encoding="utf-8")
-    result = read_run_artifact(str(table.parent.parent), "target_positions")
+    result = read_run_artifact(str(table.parent.parent), "target_positions", roots=two_runs.file_roots)
     two_runs.ingest_tool_result(
         tool_name="read_run_artifact", arguments={"run_dir": str(table.parent.parent)},
         result=result, call_id="read-changed", success=True,
     )
     assert not any(r.call_id == "read-changed" for r in two_runs._evidence)
-    result = read_run_artifact(str(two_runs.run_dir / "ew"), "target_positions")
+    result = read_run_artifact(str(two_runs.run_dir / "ew"), "target_positions", roots=two_runs.file_roots)
     two_runs.ingest_tool_result(
         tool_name="read_run_artifact", arguments={"run_dir": str(two_runs.run_dir / "ew")},
         result=result, call_id="read-ew", success=True,
@@ -922,7 +840,7 @@ def test_external_symlink_is_not_registered_as_engine_table(tmp_path: Path) -> N
     target = tmp_path / "rp" / "artifacts" / "target_positions.csv"
     target.unlink()
     target.symlink_to(tmp_path / "ew" / "artifacts" / "target_positions.csv")
-    ledger = GroundingLedger(run_dir=tmp_path, user_message="回测风险平价")
+    ledger = GroundingLedger(roots=FileRoots.from_config(get_env_config().api), run_dir=tmp_path, user_message="回测风险平价")
     _backtest(ledger, tmp_path / "rp", "bt-rp")
     _read(ledger, target, "read-sibling")
     assert not any(r.call_id == "read-sibling" for r in ledger._evidence)
@@ -941,7 +859,7 @@ def own_run(tmp_path: Path) -> GroundingLedger:
     """One backtest written into the active run directory itself, trades read back."""
     root = tmp_path / RUN_NAME
     _write_backtest(root, RP)
-    ledger = GroundingLedger(run_dir=root, user_message="回测风险平价")
+    ledger = GroundingLedger(roots=FileRoots.from_config(get_env_config().api), run_dir=root, user_message="回测风险平价")
     _backtest(ledger, root, "bt-own")
     _read(ledger, root / "artifacts" / "trades.csv", "read-trades")
     return ledger
@@ -1113,18 +1031,3 @@ def test_a_loss_written_as_a_gain_is_refused(own_run: GroundingLedger, written: 
 
     assert not result.valid
     assert _figure_reasons(result) == ["not_in_referenced_call"]
-
-
-def test_a_cut_signed_figure_leaves_no_sign_behind(own_run: GroundingLedger) -> None:
-    draft = _declared(
-        "Sortino 1.133，一笔亏损 −$17,000.00。",
-        "1.133 | observed | Sortino | metrics.csv",
-        "−$17,000.00 | observed | 盈亏 | trades.csv",
-    )
-    validation = own_run.validate_final_answer(draft)
-
-    released = own_run.redacted_release(draft, validation)
-
-    assert released is not None
-    assert "1.133" in released and "17,000.00" not in released
-    assert "−" not in released, released

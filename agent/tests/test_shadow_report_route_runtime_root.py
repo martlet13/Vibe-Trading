@@ -32,45 +32,28 @@ def test_shadow_report_is_served_from_the_configured_runtime_root(
     assert "report" in response.text
 
 
-def test_rendered_report_is_readable_through_the_route(monkeypatch, tmp_path) -> None:
-    from src.shadow_account import (
-        AttributionBreakdown,
-        ShadowBacktestResult,
-        ShadowProfile,
-        render_shadow_report,
-    )
+def test_saved_profile_can_be_read_without_loading_a_scanner(tmp_path, monkeypatch):
+    import json
 
-    monkeypatch.setenv("VIBE_TRADING_HOME", str(tmp_path / "state-root"))
-    profile = ShadowProfile(
-        shadow_id="shadow_0123abcd",
-        created_at="2026-01-06T00:00:00Z",
-        journal_hash="fixture",
-        source_market="us",
-        profitable_roundtrips=0,
-        total_roundtrips=0,
-        date_range=("2026-01-02", "2026-01-05"),
-        profile_text="Runtime root report integration fixture",
-        rules=(),
-        preferred_markets=("us",),
-        typical_holding_days=(0.0, 0.0),
-    )
-    result = ShadowBacktestResult(
-        shadow_id=profile.shadow_id,
-        per_market={},
-        combined={},
-        equity_curves={},
-        attribution=AttributionBreakdown(0.0, 0.0, 0.0, 0.0, 0.0),
-        shadow_total_pnl=None,
-        real_total_pnl=0.0,
-        delta_pnl=None,
-    )
-    rendered = render_shadow_report(profile, result)
-    with _client() as client:
-        response = client.get(f"/shadow-reports/{profile.shadow_id}?format=html")
-        assert response.status_code == 200
-        assert response.text == Path(rendered["html_path"]).read_text(encoding="utf-8")
-        assert profile.profile_text in response.text
-        if rendered["pdf_path"]:
-            response = client.get(f"/shadow-reports/{profile.shadow_id}?format=pdf")
-            assert response.status_code == 200
-            assert response.content == Path(rendered["pdf_path"]).read_bytes()
+    from src.shadow_account.storage import load_profile, profiles_dir
+
+    monkeypatch.setenv("VIBE_TRADING_HOME", str(tmp_path))
+    profile = {
+        "shadow_id": "shadow_0123abcd", "created_at": "2026-01-12", "journal_hash": "legacy",
+        "source_market": "hk", "profitable_roundtrips": 2, "total_roundtrips": 3,
+        "date_range": ["2025-01-01", "2025-12-31"], "profile_text": "Old profile",
+        "preferred_markets": ["hk"], "typical_holding_days": [2, 5],
+        "rules": [{
+            "rule_id": "R1", "human_text": "Original", "entry_condition": {"entry_rsi14": ["gt", 40]},
+            "exit_condition": {}, "holding_days_range": [2, 5], "support_count": 2,
+            "coverage_rate": 1.0, "sample_trades": [],
+        }],
+    }
+    path = profiles_dir() / "shadow_0123abcd.json"
+    path.write_text(json.dumps(profile), encoding="utf-8")
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    saved = load_profile(profile["shadow_id"])
+    assert saved.profile_text == profile["profile_text"]
+    assert saved.rules[0].entry_condition == profile["rules"][0]["entry_condition"]
+    assert saved.rules[0].weight == 1.0
+    assert before == (path.read_bytes(), path.stat().st_mtime_ns)

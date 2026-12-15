@@ -1,9 +1,12 @@
 ---
 name: trade-journal
-description: Analyze a user's trade journal (CSV/Excel broker export). Parses 同花顺/东方财富/富途/generic formats, produces a trading profile and 4 behavior diagnostics (disposition effect, overtrading, chasing, anchoring). Use the `analyze_trade_journal` tool.
+description: "Analyze a broker trade export (Tonghuashun, Eastmoney, Futu or generic) with analyze_trade_journal: trading profile and four behavior diagnostics. Use when the user uploads their trades."
 category: tool
+tools: [analyze_trade_journal]
 ---
 # Trade Journal Analysis
+
+For personal strategy extraction, historical validation or future tracking, load the shadow-account skill after the journal analysis. Include both winning and losing trades.
 
 ## Purpose
 

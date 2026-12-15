@@ -62,7 +62,7 @@ REQUIRED_TOOL_NAMES = {
     "trading_history",
     "alpha_zoo",
     "alpha_bench",
-    "paper_trade_step",
+    "paper_trade",
 }
 
 
@@ -194,6 +194,12 @@ def test_mcp_server_happy_path() -> None:
             f"expected at least {EXPECTED_MIN_TOOL_COUNT} tools, got {len(tools)}"
         )
         tool_names = {t["name"] for t in tools}
+        assert "scan_shadow_signals" not in tool_names
+        assert {"paper_trade", "desk_runs", "run_desk", "list_desk_presets"} <= tool_names
+        assert tool_names.isdisjoint({
+            "run_swarm", "list_swarm_presets", "cancel_swarm", "get_swarm_status", "retry_run",
+        })
+        assert tool_names.isdisjoint({"paper_trade_step", "paper_trade_reconcile", "extract_shadow_strategy", "run_shadow_backtest", "render_shadow_report"})
         missing = REQUIRED_TOOL_NAMES - tool_names
         assert not missing, f"required tools missing from catalogue: {sorted(missing)}"
 
@@ -320,13 +326,13 @@ def test_mcp_stdio_projects_redacted_swarm_metadata(tmp_path: Path) -> None:
                 "id": 2,
                 "method": "tools/call",
                 "params": {
-                    "name": "get_swarm_status",
+                    "name": "get_run_result",
                     "arguments": {"run_id": "mcp-status-run"},
                 },
             },
         )
         response, detail = _wait_for_id(q, 2, CALL_TIMEOUT)
-        assert response is not None, f"get_swarm_status did not respond (status={detail})"
+        assert response is not None, f"get_run_result did not respond (status={detail})"
         status = _extract_tool_result(response)
         assert status["provider"] == "[redacted]"
         assert status["model"] == "[redacted]"
@@ -354,3 +360,70 @@ def test_mcp_stdio_projects_redacted_swarm_metadata(tmp_path: Path) -> None:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_mcp_stdio_keeps_baostock_diagnostics_off_stdout() -> None:
+    """Run the real SDK metadata, dividend and connect-failure paths via MCP."""
+    script = """
+import baostock as bs
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from mcp.server.fastmcp import FastMCP
+from backtest.loaders.baostock_loader import _baostock_socket_guard
+
+server = FastMCP("baostock-output-regression")
+
+@server.tool()
+def sdk_failures() -> dict:
+    with _baostock_socket_guard(5) as acquired:
+        assert acquired
+        metadata = bs.query_stock_basic(code="x")
+        dividend = bs.query_dividend_data(code="x")
+        fail = Mock(side_effect=OSError("offline"))
+        with patch.object(bs.util.socketutil, "socket", SimpleNamespace(
+                socket=fail, AF_INET=2, SOCK_STREAM=1)):
+            assert bs.util.socketutil.get_default_socket() is None
+            assert fail.called
+    return {"metadata": metadata.error_code, "dividend": dividend.error_code}
+
+server.run(transport="stdio")
+"""
+    proc = subprocess.Popen(
+        [sys.executable, "-u", "-c", script], cwd=str(AGENT_DIR),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    )
+    messages: Queue = Queue()
+    threading.Thread(target=_reader, args=(proc.stdout, messages), daemon=True).start()
+
+    def response(expected, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            line = messages.get(timeout=max(0.01, deadline - time.monotonic()))
+            assert line is not None, "MCP server exited"
+            obj = json.loads(line)
+            assert obj["jsonrpc"] == "2.0"
+            if obj.get("id") == expected:
+                return obj
+        pytest.fail("MCP response timed out")
+
+    try:
+        _send(proc, {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05", "capabilities": {},
+                "clientInfo": {"name": "baostock-output-test", "version": "1"},
+            },
+        })
+        assert "result" in response(1, INIT_TIMEOUT)
+        _send(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        _send(proc, {
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "sdk_failures", "arguments": {}},
+        })
+        result = _extract_tool_result(response(2, CALL_TIMEOUT))
+        assert result["metadata"] != "0"
+        assert result["dividend"] != "0"
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+        proc.wait(timeout=10)

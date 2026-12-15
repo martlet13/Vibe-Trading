@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from src.tools.path_utils import FileRoots
+from src.config.accessor import get_env_config
+from src.config.env_schema import EnvConfig
+
+
 import json
 import sqlite3
 
@@ -11,7 +16,7 @@ from fastapi.testclient import TestClient
 
 from src.session.search import SessionSearchIndex
 from src.tools.path_utils import resolve_safe_path
-from src.tools.swarm_tool import _build_variables, _match_preset, _merge_variables
+from src.tools.desk_tool import _build_variables, _merge_variables
 from src.tools.write_file_tool import WriteFileTool
 
 
@@ -57,36 +62,20 @@ def test_case_alias_and_symlink_paths_use_real_directory_identity(tmp_path):
     root.mkdir()
     lower = tmp_path / "dropbox"
     if lower.exists() and lower.samefile(root):
-        output = resolve_safe_path(str(lower / "report.txt"), None, [root], purpose="write")
+        output = resolve_safe_path(str(lower / "report.txt"), None, [root], purpose="write", roots=FileRoots.from_config(get_env_config().api))
         assert output == root.resolve() / "report.txt"
     else:
         lower.mkdir()
         with pytest.raises(ValueError):
-            resolve_safe_path(str(lower / "report.txt"), None, [root], purpose="write")
+            resolve_safe_path(str(lower / "report.txt"), None, [root], purpose="write", roots=FileRoots.from_config(get_env_config().api))
     alias = tmp_path / "cloud-alias"
     alias.symlink_to(root, target_is_directory=True)
-    assert resolve_safe_path(str(alias / "report.txt"), None, [root]) == root.resolve() / "report.txt"
+    assert resolve_safe_path(str(alias / "report.txt"), None, [root], roots=FileRoots.from_config(get_env_config().api)) == root.resolve() / "report.txt"
     outside = tmp_path / "private"
     outside.mkdir()
     (root / "escape").symlink_to(outside, target_is_directory=True)
     with pytest.raises(ValueError):
-        resolve_safe_path(str(root / "escape" / "secret.txt"), None, [root])
-
-
-@pytest.mark.parametrize("prompt,preset,asset,key,duration", [
-    ("Analyze XRP for the next 7 days", "crypto_research_lab", "XRP", "timeframe", "7 days"),
-    ("分析铜，未来两周", "commodity_research_team", "copper", "horizon", "2 weeks"),
-    ("分析铁矿石未来七天", "commodity_research_team", "iron ore", "horizon", "7 days"),
-    ("Analyze copper for the next six months", "commodity_research_team", "copper", "horizon", "6 months"),
-])
-def test_swarm_actual_worker_templates_retain_explicit_assets_and_duration(prompt, preset, asset, key, duration):
-    from src.swarm.presets import load_preset
-    assert _match_preset(prompt) == preset
-    variables = _build_variables(preset, prompt)
-    assert variables[key] == duration
-    for task in load_preset(preset)["tasks"]:
-        rendered = task["prompt_template"].format_map(variables)
-        assert asset in rendered and duration in rendered
+        resolve_safe_path(str(root / "escape" / "secret.txt"), None, [root], roots=FileRoots.from_config(get_env_config().api))
 
 
 def test_swarm_unknown_asset_is_not_replaced_by_default_crypto_basket():
@@ -132,7 +121,7 @@ def test_pdf_write_authenticated_download_and_im_delivery_share_real_file(tmp_pa
     monkeypatch.setenv("VIBE_TRADING_HOME", str(tmp_path / "runtime"))
     from src.config.accessor import reset_env_config
     reset_env_config()
-    payload = json.loads(WriteFileTool().execute(path=str(tmp_path / "研究报告.pdf"), content=(
+    payload = json.loads(WriteFileTool(roots=FileRoots.from_config(get_env_config().api)).execute(path=str(tmp_path / "研究报告.pdf"), content=(
         "# 研究报告\n\n投资策略 < & >\n\n| 指标 | 观察 |\n| --- | --- |\n| 样本 | 完整 |\n")))
     assert payload["status"] == "ok"
     path = report_artifacts.report_path(payload["report_id"])
@@ -158,14 +147,15 @@ def test_pdf_write_authenticated_download_and_im_delivery_share_real_file(tmp_pa
 
 def test_pdf_render_failure_preserves_existing_file_and_reports_error(tmp_path, monkeypatch):
     from src.tools import pdf_report
-    monkeypatch.setattr("src.tools.write_file_tool.allowed_write_roots", lambda: [tmp_path])
+    monkeypatch.setenv("VIBE_TRADING_ALLOWED_WRITE_ROOTS", str(tmp_path))
     target = tmp_path / "report.pdf"
     target.write_bytes(b"previous version")
     def fail(*args):
         raise RuntimeError("render failed")
     monkeypatch.setattr(pdf_report, "render_markdown_pdf", fail)
-    result = json.loads(WriteFileTool().execute(path=str(target), content="# A report"))
+    result = json.loads(WriteFileTool(roots=FileRoots.from_config(EnvConfig().api)).execute(path=str(target), content="# A report"))
     assert result["status"] == "error"
+    assert "render failed" in result["error"]
     assert target.read_bytes() == b"previous version"
 
 

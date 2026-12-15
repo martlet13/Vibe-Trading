@@ -1,4 +1,4 @@
-"""T6 gate — the public ``paper_trade_step`` surface for cn_a 5m (document leg).
+"""T6 gate — ``paper_trade`` simulation surface for cn_a 5m (document leg).
 
 The engine-only suites (T3/T4) prove matching against in-test frames.  This
 suite drives the SAME public entry point the runner consumes, with the loader
@@ -28,9 +28,9 @@ from typing import Any, Iterable, Mapping, Sequence
 
 import pytest
 
-from src.tools.paper_trade import tool as tool_module
-from src.tools.paper_trade.schema import CANCELED_REASON_CODE
-from src.tools.paper_trade.tool import PaperTradeDocument, run_paper_trade_step
+from src.paper.matching import simulation as tool_module
+from src.paper.matching.schema import CANCELED_REASON_CODE
+from src.paper.matching.simulation import simulate
 from tests.paper_trade_5m_fixtures import (
     DispersedFirstBarLoader,
     FixtureCalendar,
@@ -204,9 +204,9 @@ def test_a_value_error_stays_a_non_retryable_invalid_request(monkeypatch) -> Non
     assert "unknown market" in document["message"]
 
 
-def test_the_document_is_a_str_that_carries_the_fetch_evidence() -> None:
+def test_the_document_is_plain_json() -> None:
     loader = FixtureLoader()
-    raw = run_paper_trade_step(
+    raw = simulate(
         _payload(),
         loader=loader,
         ch_client=None,
@@ -214,11 +214,7 @@ def test_the_document_is_a_str_that_carries_the_fetch_evidence() -> None:
         limits_client=None,
     )
 
-    assert isinstance(raw, str)
-    assert isinstance(raw, PaperTradeDocument)
-    assert raw.market_data is not None
-    assert raw.market_data.interval == "5m"
-    assert raw.market_data.data[_SYM].session_bar is not None
+    assert type(raw) is str
     assert json.loads(raw)["schema_version"] == "pt-v1.2"
     assert str(raw) == raw
 

@@ -18,6 +18,7 @@ data reads but simulates orders locally.
 
 from __future__ import annotations
 
+from src.trading.connectors._shared import broker_float as _to_float
 import json
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
@@ -26,6 +27,7 @@ from types import ModuleType
 from typing import Any, Mapping
 
 from src.config.paths import get_runtime_root
+from src.trading.connectors._shared import SIMULATED_ORDER_PREFIX, cancel_simulated_order, save_private_config
 
 CONFIG_FILENAME = "shoonya.json"
 
@@ -41,10 +43,6 @@ SHOONYA_API_URL = "https://api.shoonya.com/NorenWClientTP"
 #: exposes no runtime paper/live discriminator (TOTP login reaches the same real
 #: account), so — following the Longbridge precedent — the connector is
 #: structurally capped at paper and never opens a live order path.
-#: Prefix of every order id the local paper simulator issues. ``cancel_order``
-#: refuses any other id, because only these orders exist in the simulation.
-_PAPER_ORDER_PREFIX = "PAPER-"
-
 _PAPER_ONLY_ERROR = (
     "Shoonya connector is paper-only: it exposes no runtime paper/live "
     "discriminator, so live order placement is not supported. Use a "
@@ -168,17 +166,7 @@ def load_config() -> ShoonyaConfig:
 
 
 def save_config(config: ShoonyaConfig) -> Path:
-    path = config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(asdict(config), indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    try:
-        path.chmod(0o600)
-    except OSError:
-        pass
-    return path
+    return save_private_config(config_path(), config)
 
 
 def shoonya_available() -> bool:
@@ -485,7 +473,7 @@ def place_order(
     # Paper-only: simulate locally (Shoonya has no sandbox).
     return {
         "status": "ok",
-        "order_id": f"{_PAPER_ORDER_PREFIX}{clean_symbol}-{buy_or_sell}-{qty}",
+        "order_id": f"{SIMULATED_ORDER_PREFIX}{clean_symbol}-{buy_or_sell}-{qty}",
         "symbol": clean_symbol,
         "side": side_token.lower(),
         "profile": cfg.profile,
@@ -513,29 +501,7 @@ def cancel_order(
     if not cfg.is_paper:
         return {"status": "error", "error": _PAPER_ONLY_ERROR}
 
-    clean_id = str(order_id or "").strip()
-    if not clean_id:
-        return {"status": "error", "error": "order_id is required"}
-    if not clean_id.startswith(_PAPER_ORDER_PREFIX):
-        # The paper profile reads the real account, so a live order's id can
-        # arrive here; acknowledging it would report a cancel that never
-        # happened while the real order keeps working.
-        return {
-            "status": "error",
-            "error": (
-                f"order {clean_id!r} was not issued by this paper simulator, so it "
-                "cannot be cancelled here; cancel a real order with the broker"
-            ),
-        }
-
-    return {
-        "status": "ok",
-        "order_id": clean_id,
-        "symbol": symbol.strip().upper() if isinstance(symbol, str) and symbol.strip() else None,
-        "profile": cfg.profile,
-        "is_paper": True,
-        "cancelled": True,
-    }
+    return cancel_simulated_order(order_id, symbol, profile=cfg.profile)
 
 
 # ---------------------------------------------------------------------------
@@ -630,22 +596,6 @@ def _public_config(cfg: ShoonyaConfig) -> dict[str, Any]:
     if data.get("user_id"):
         data["user_id"] = data["user_id"][:2] + "***"
     return data
-
-
-def _to_float(value: Any, default: float = 0.0) -> float:
-    """Coerce a Shoonya API field to float, tolerating empty strings.
-
-    Shoonya frequently returns ``""`` for unset numeric fields (e.g. ``netavgprc``,
-    ``lp``). ``float("")`` raises ``ValueError``, so a bare ``float(item.get(k, 0))``
-    crashes when the key is present but empty — the ``.get`` default only fires on
-    a missing key, not an empty value.
-    """
-    if value is None or value == "":
-        return default
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
 
 
 def _to_int(value: Any, default: int = 0) -> int:

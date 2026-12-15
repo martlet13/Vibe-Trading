@@ -31,6 +31,7 @@ from typing import Any
 
 from backtest.loaders import eastmoney_client, yahoo_client
 
+from src.data_gateway.reads import public_data_read
 from src.agent.tools import BaseTool
 
 logger = logging.getLogger(__name__)
@@ -275,6 +276,10 @@ class StockNewsTool(BaseTool):
         "China-market finance articles. "
         'Example: {"code": "600519.SH", "scope": "stock", "limit": 10}.'
     )
+    catalog_summary = (
+        "Fetch recent news headlines for one stock (A-share, US, HK, Brazil) or broad "
+        "China-market finance news."
+    )
     parameters = {
         "type": "object",
         "properties": {
@@ -307,6 +312,7 @@ class StockNewsTool(BaseTool):
         "required": [],
     }
 
+    @public_data_read()
     def execute(self, **kwargs: Any) -> str:
         """Fetch news headlines for one stock or the broad market.
 
@@ -377,6 +383,10 @@ class StockNewsTool(BaseTool):
             # spelling (PETR4.SA) is the listing.
             if suffix == "SA":
                 query = code.upper()
+            # A dotted US share class (BRK.B.US) is hyphenated on Yahoo
+            # (BRK-B); the bare-query split would collapse it to BRK.
+            elif suffix == "US":
+                query = yahoo_client.map_symbol(code)
             return self._stock_via_yahoo(code, query, limit)
         return self._error(
             f"unsupported market for code {code!r}; expected suffix in "

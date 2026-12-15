@@ -81,6 +81,7 @@ class TradingViewSignalsTool(BaseTool):
     """Read AI Agent Lens packets the local TradingView webhook has stored."""
 
     name = "tradingview_signals"
+    catalog_summary = "Read AI Agent Lens packets the local TradingView webhook stored: regime, scores, levels, setup."
     description = (
         "Read TradingView chart packets (AI Agent Lens indicator) received by the local "
         "webhook: one closed candle per packet with regime, trend, momentum, structure, "

@@ -1,6 +1,6 @@
 """Web search tool: multi-engine search with an optional keyless Parallel path.
 
-`ddgs` (the successor to `duckduckgo_search`) is a metasearch aggregator: it can
+`ddgs` is a metasearch aggregator: it can
 query DuckDuckGo, Google, Bing, Brave, Mojeek, Yahoo and more behind one API,
 none of which need an API key.  DuckDuckGo alone rate-limits aggressively from
 cloud / shared IPs (issue #231: ``web_search`` showed ❌ while the run still
@@ -16,6 +16,7 @@ import logging
 import time
 from typing import Any
 
+from src.data_gateway.reads import public_data_read
 from src.agent.tools import BaseTool
 from src.config.accessor import get_env_config
 from src.security.scanner import with_security_warnings
@@ -28,7 +29,6 @@ logger = logging.getLogger(__name__)
 _DEFAULT_BACKENDS = "duckduckgo, google, bing, brave, mojeek, yahoo"
 _MAX_ATTEMPTS = 3
 _BACKOFF_BASE_SECONDS = 0.8
-_MAX_PARALLEL_ERROR_CHARS = 200
 
 
 def _aliyun_iqs_search(query: str, max_results: int = 5) -> list[dict] | None:
@@ -136,15 +136,13 @@ class WebSearchTool(BaseTool):
     """Search configured providers and free engines, returning top results."""
 
     name = "web_search"
+    background_safe = True
 
     @classmethod
     def check_available(cls) -> bool:
-        """Available only if ddgs or duckduckgo_search is installed."""
+        """Available only if ddgs is installed."""
         try:
-            try:
-                import ddgs  # noqa: F401
-            except ImportError:
-                import duckduckgo_search  # noqa: F401
+            import ddgs  # noqa: F401
             return True
         except ImportError:
             return False
@@ -152,6 +150,10 @@ class WebSearchTool(BaseTool):
         "Search the web using configured providers and free search engines. "
         "Returns top results with title, URL, and snippet. Use "
         "this to find information, news, or URLs before reading them with read_url."
+    )
+    catalog_summary = (
+        "Search the web for information, news or URLs; returns titles, URLs and snippets, then "
+        "read a page with read_url."
     )
     parameters = {
         "type": "object",
@@ -170,6 +172,7 @@ class WebSearchTool(BaseTool):
     }
     repeatable = True
 
+    @public_data_read(cacheable=False)
     def execute(self, **kwargs: Any) -> str:
         """Run a web search across free engines with retry and backend fallback.
 
@@ -230,49 +233,17 @@ class WebSearchTool(BaseTool):
             except Exception as exc:  # noqa: BLE001
                 logger.warning("aliyun_iqs failed: %s, trying other search providers", exc)
 
-        parallel_error: str | None = None
-        if get_env_config().agent_tuning.vibe_trading_search_parallel:
-            try:
-                from src.tools._parallel_search import search_parallel
-
-                payload = search_parallel(query, max_results)
-                if payload["results"]:
-                    return json.dumps(payload, ensure_ascii=False)
-            except Exception as exc:  # noqa: BLE001 — keep existing sources usable
-                parallel_error = (str(exc) or type(exc).__name__)[:_MAX_PARALLEL_ERROR_CHARS]
-                logger.warning("Parallel search failed: %s, falling through to ddgs", parallel_error)
-
-        parallel_error_prefix = f"Parallel search failed: {parallel_error}. " if parallel_error else ""
         try:
             from ddgs import DDGS
 
-            supports_backend = True
         except ImportError:
-            try:
-                from duckduckgo_search import DDGS  # legacy package, no engine selection
-            except ImportError:
-                payload = {
-                    "status": "error",
-                    "error": parallel_error_prefix + "Web search package not installed. Run: pip install ddgs",
-                }
-                if parallel_error:
-                    payload = with_security_warnings(payload, fields=("error",))
-                return json.dumps(payload, ensure_ascii=False)
-            supports_backend = False
+            return json.dumps({"status": "error", "error": "Install ddgs to enable web search."})
 
         last_error: Exception | None = None
         for attempt in range(1, _MAX_ATTEMPTS + 1):
             try:
                 with DDGS() as client:
-                    if supports_backend:
-                        raw = list(client.text(query, max_results=max_results, backend=backends))
-                    else:
-                        raw = list(client.text(query, max_results=max_results))
-            except TypeError as exc:
-                # Older ddgs/duckduckgo_search without the backend kwarg.
-                last_error = exc
-                supports_backend = False
-                continue
+                    raw = list(client.text(query, max_results=max_results, backend=backends))
             except Exception as exc:  # noqa: BLE001 — surface a clean error to the agent
                 # An empty aggregator answer says nothing about the fallback
                 # sources. Treat its exception and an empty list identically.
@@ -305,7 +276,7 @@ class WebSearchTool(BaseTool):
             payload = {
                 "status": "ok",
                 "query": query,
-                "backends": backends if supports_backend else "duckduckgo",
+                "backends": backends,
                 "results": results,
             }
             payload = with_security_warnings(
@@ -344,12 +315,12 @@ class WebSearchTool(BaseTool):
                     fb_err = f"{fb_name}: {exc}"
                     fb_errors.append(fb_err)
                     continue
-        if last_error is None and not fb_errors and parallel_error is None:
+        if last_error is None and not fb_errors:
             return json.dumps(
                 {
                     "status": "ok",
                     "query": query,
-                    "backends": backends if supports_backend else "duckduckgo",
+                    "backends": backends,
                     "results": [],
                     "note": "No results found after trying the enabled search sources.",
                 },
@@ -358,15 +329,12 @@ class WebSearchTool(BaseTool):
         payload = {
             "status": "error",
             "error": (
-                parallel_error_prefix
-                + f"Web search failed after {attempt} ddgs attempts "
-                f"(backends: {backends if supports_backend else 'duckduckgo'}): {last_error or 'no results'}. "
+                f"Web search failed after {attempt} ddgs attempts "
+                f"(backends: {backends}): {last_error or 'no results'}. "
                 f"CN fallbacks (sogou, bing_cn): {'; '.join(fb_errors) or fb_err}. "
                 "Retry shortly, set VIBE_TRADING_SEARCH_BACKENDS to a different engine list, "
                 "set VIBE_TRADING_SEARCH_BING_FALLBACK=0 to disable CN fallback, or read a "
                 "known URL directly with read_url."
             ),
         }
-        if parallel_error:
-            payload = with_security_warnings(payload, fields=("error",))
         return json.dumps(payload, ensure_ascii=False)

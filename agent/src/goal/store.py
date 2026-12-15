@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from src.tools.path_utils import FileRoots
+
 import hashlib
 import json
-import os
 import sqlite3
 import threading
 import uuid
@@ -552,6 +553,9 @@ class GoalStore:
     def delete_session_goals(self, session_id: str) -> int:
         """Delete all goal ledger rows for a session.
 
+        Both session deleters (the API and the SDK) call this, so it also marks
+        the research-project edges that point at the deleted goals as stale.
+
         Args:
             session_id: Session whose goal ledger should be removed.
 
@@ -565,6 +569,8 @@ class GoalStore:
                 (session_id,),
             ).fetchone()
             count = int(row[0]) if row else 0
+            goal_ids = [r[0] for r in self._conn.execute(
+                "SELECT goal_id FROM goals WHERE session_id = ?", (session_id,)).fetchall()]
             for table in (
                 "goal_audits",
                 "goal_evidence",
@@ -573,6 +579,9 @@ class GoalStore:
                 "goals",
             ):
                 self._conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
+        from src.projects.goals import on_session_deleted
+
+        on_session_deleted(session_id, goal_ids)
         return count
 
     @_synchronized
@@ -602,6 +611,7 @@ class GoalStore:
     def append_evidence(
         self,
         *,
+        roots: FileRoots,
         session_id: str,
         goal_id: str,
         expected_goal_id: str,
@@ -637,7 +647,7 @@ class GoalStore:
 
             now = _now_iso()
             freshness_status = "fresh" if evidence.data_as_of else "unknown"
-            verification_status = self._verification_status(evidence)
+            verification_status = self._verification_status(evidence, roots=roots)
             self._conn.execute(
                 """
                 INSERT INTO goal_evidence (
@@ -765,6 +775,12 @@ class GoalStore:
         updated = self.get_goal(goal_id)
         if updated is None:
             raise RuntimeError("updated goal could not be reloaded")
+        if status is GoalStatus.COMPLETE:
+            from src.projects.goals import on_goal_completed
+
+            # A goal completed in a session attached to a research project
+            # leaves a note snapshot there (#2518).
+            on_goal_completed(self, updated)
         return updated
 
     @_synchronized
@@ -843,11 +859,11 @@ class GoalStore:
         return goal
 
     @staticmethod
-    def _verification_status(evidence: EvidenceInput) -> str:
+    def _verification_status(evidence: EvidenceInput, *, roots: FileRoots) -> str:
         """Return whether evidence has a traceable local artifact/run source."""
         if evidence.artifact_path:
             try:
-                artifact = safe_document_path(evidence.artifact_path)
+                artifact = safe_document_path(evidence.artifact_path, roots=roots)
             except ValueError:
                 artifact = None
             if artifact and artifact.is_file():
@@ -855,7 +871,7 @@ class GoalStore:
                     return "verified"
         if evidence.run_id:
             try:
-                run_dir = safe_run_id(evidence.run_id)
+                run_dir = safe_run_id(evidence.run_id, roots=roots)
             except ValueError:
                 run_dir = None
             if run_dir and run_dir.is_dir():
@@ -1019,3 +1035,21 @@ class GoalStore:
             contradicts_claim_ids=list(_json_loads(row["contradicts_claim_ids_json"], [])),
             created_at=row["created_at"],
         )
+
+
+_shared_store: GoalStore | None = None
+_store_lock = threading.Lock()
+
+
+def get_goal_store() -> GoalStore:
+    """Open the finance ledger shared by CLI, MCP and REST on first use.
+
+    Returns:
+        The store for the currently configured database path.
+    """
+    global _shared_store
+    path = _default_db_path()
+    with _store_lock:
+        if _shared_store is None or _shared_store.db_path != path:
+            _shared_store = GoalStore(path)
+        return _shared_store

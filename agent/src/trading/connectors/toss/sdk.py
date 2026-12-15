@@ -32,10 +32,11 @@ from typing import Any, Mapping
 import requests
 
 from src.config.paths import get_runtime_root
+from src.trading.connectors._shared import READ_ONLY_GUARD as PAPER_GUARD
+from src.trading.connectors._shared import read_only_refusal, save_private_config
 
 CONFIG_FILENAME = "toss.json"
 DEFAULT_BASE_URL = "https://openapi.tossinvest.com"
-PAPER_GUARD = "read_only_no_runtime_discriminator"
 
 PROFILE_ENVIRONMENTS = {
     "paper": "paper",
@@ -166,14 +167,7 @@ def load_config() -> TossConfig:
 
 def save_config(config: TossConfig) -> Path:
     """Persist Toss settings with owner-only permissions."""
-    path = config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(asdict(config), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    try:
-        path.chmod(0o600)
-    except OSError:
-        pass
-    return path
+    return save_private_config(config_path(), config)
 
 
 def check_status(config: TossConfig | None = None) -> dict[str, Any]:
@@ -409,8 +403,8 @@ def place_order(
     cfg = config or load_config()
     # ---- HARD GUARD: no verified live safety boundary (must run first) ----
     if cfg.environment != "paper":
-        return _order_refused(cfg, _LIVE_ORDER_ERROR, symbol=symbol, side=side)
-    return _order_refused(
+        return read_only_refusal(cfg, _LIVE_ORDER_ERROR, symbol=symbol, side=side)
+    return read_only_refusal(
         cfg,
         _ORDER_DISABLED_ERROR,
         symbol=symbol,
@@ -433,8 +427,8 @@ def cancel_order(
     cfg = config or load_config()
     # ---- HARD GUARD: no verified live safety boundary (must run first) ----
     if cfg.environment != "paper":
-        return _order_refused(cfg, _LIVE_ORDER_ERROR, order_id=order_id, symbol=symbol)
-    return _order_refused(cfg, _ORDER_DISABLED_ERROR, order_id=order_id, symbol=symbol)
+        return read_only_refusal(cfg, _LIVE_ORDER_ERROR, order_id=order_id, symbol=symbol)
+    return read_only_refusal(cfg, _ORDER_DISABLED_ERROR, order_id=order_id, symbol=symbol)
 
 
 # ---------------------------------------------------------------------------
@@ -572,17 +566,6 @@ def _public_config(cfg: TossConfig) -> dict[str, Any]:
     if data.get("client_secret"):
         data["client_secret"] = "***redacted***"
     return data
-
-
-def _order_refused(config: TossConfig, message: str, **extra: Any) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "status": "error",
-        "error": message,
-        "profile": config.profile,
-        "paper_guard": PAPER_GUARD,
-    }
-    payload.update({key: value for key, value in extra.items() if value is not None})
-    return payload
 
 
 def _as_iter(value: Any) -> list[Any]:

@@ -20,6 +20,7 @@ from src.factors.base import (
     delta,
     observed_over,
     rank,
+    rolling_sum,
     safe_div,
     scale,
     signed_power,
@@ -47,14 +48,9 @@ __alpha_meta__ = {
     'universe': ['equity_us', 'equity_in', 'equity_kr'],
     'frequency': ['1D'],
     'decay_horizon': 5,
-    'min_warmup_bars': 44,
+    'min_warmup_bars': 58,
     'notes': '',
 }
-
-
-def _rolling_sum(df: pd.DataFrame, n: int) -> pd.DataFrame:
-    """Rolling window sum; warmup -> NaN."""
-    return df.rolling(window=n, min_periods=n).sum()
 
 
 def compute(panel: dict) -> pd.DataFrame:
@@ -65,8 +61,6 @@ def compute(panel: dict) -> pd.DataFrame:
     vwap = panel["vwap"]
     adv20 = ts_mean(volume, 20)
 
-    # Helper aliases (local closures keep the file standalone & purity-safe).
-    rolling_sum = _rolling_sum
     lhs = ts_rank(ts_corr(close, rolling_sum(adv20, 15), 6), 20)
     rhs = rank((open_ + close) - (vwap + open_))
     out = (lhs < rhs).astype(float) * -1.0

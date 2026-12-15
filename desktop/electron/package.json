@@ -1,6 +1,6 @@
 {
   "name": "vibe-trading-desktop-unofficial-community",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "author": "Vibe-Trading Desktop Community Contributors",
   "license": "MIT",
@@ -29,13 +29,16 @@
     "brace-expansion@^5.0.0": "^5.0.12",
     "fast-uri@^3.0.0": "^3.1.9",
     "undici@^6.0.0": "^6.29.1",
-    "undici@^7.0.0": "^7.30.1"
+    "undici@^7.0.0": "^7.30.1",
+    "minimatch@^9.0.0": "^11.0.8",
+    "minimatch@^10.0.0": "^11.0.8",
+    "tar@^7.0.0": "^8.1.4"
   },
   "devDependencies": {
     "@electron-internal/extract-zip": "1.0.4",
     "@types/node": "^24.10.0",
-    "electron": "43.8.4",
-    "electron-builder": "26.15.3",
+    "electron": "43.9.1",
+    "electron-builder": "26.18.0",
     "typescript": "^5.9.3"
   },
   "build": {
@@ -91,7 +94,12 @@
       "useZip": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
-      "createStartMenuShortcut": true
+      "createStartMenuShortcut": true,
+      "deleteAppDataOnUninstall": false
     }
+  },
+  "desktopUpdates": {
+    "feedUrl": "",
+    "allowedPublisherCertificateSha256": []
   }
 }
